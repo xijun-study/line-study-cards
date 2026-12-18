@@ -1,0 +1,31 @@
+name: 📚 每日早安連載（07:00 同書分批）
+
+on:
+  schedule:
+    # 每天台灣時間 07:00（UTC 23:00）
+    - cron: '0 23 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  send-book-batch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得最新圖卡與進度
+        uses: actions/checkout@v4
+
+      - name: 發送今日書籍批次到 LINE
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python3 scripts/send_cards.py book
+
+      - name: 儲存今日進度
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git diff --staged --quiet || git commit -m "chore: update book batch progress"
+          git push
