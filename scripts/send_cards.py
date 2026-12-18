@@ -23,6 +23,7 @@ REPO_OWNER = os.environ.get("GITHUB_REPOSITORY", "xijun-study/line-study-cards")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
 LINE_USER_ID = os.environ.get("LINE_USER_ID", "").strip()
+SEND_MODE = os.environ.get("SEND_MODE", "broadcast").strip().lower()
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 
 
@@ -80,17 +81,26 @@ def clean_book_name(folder_name: str) -> str:
 
 
 def push_line_messages(messages: list[dict]):
+    if SEND_MODE == "broadcast":
+        api_url = "https://api.line.me/v2/bot/message/broadcast"
+        body_obj = {"messages": messages}
+    else:
+        api_url = "https://api.line.me/v2/bot/message/push"
+        body_obj = {"to": LINE_USER_ID or "<USER_ID>", "messages": messages}
+
     if DRY_RUN:
-        print("=== DRY RUN PAYLOAD ===")
-        print(json.dumps({"to": LINE_USER_ID or "<USER_ID>", "messages": messages}, ensure_ascii=False, indent=2))
+        print(f"=== DRY RUN ({SEND_MODE}) PAYLOAD -> {api_url} ===")
+        print(json.dumps(body_obj, ensure_ascii=False, indent=2))
         return
 
-    if not LINE_TOKEN or not LINE_USER_ID:
-        raise RuntimeError("缺少環境變數 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID，請檢查 GitHub Secrets 設定。")
+    if not LINE_TOKEN:
+        raise RuntimeError("缺少環境變數 LINE_CHANNEL_ACCESS_TOKEN，請檢查 GitHub Secrets 設定。")
+    if SEND_MODE != "broadcast" and not LINE_USER_ID:
+        raise RuntimeError("缺少環境變數 LINE_USER_ID，請檢查 GitHub Secrets 設定。")
 
-    payload = json.dumps({"to": LINE_USER_ID, "messages": messages}).encode("utf-8")
+    payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
-        "https://api.line.me/v2/bot/message/push",
+        api_url,
         data=payload,
         headers={
             "Content-Type": "application/json",
@@ -100,10 +110,10 @@ def push_line_messages(messages: list[dict]):
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            print(f"LINE Push 成功！HTTP {resp.status}")
+            print(f"LINE {SEND_MODE} 成功！HTTP {resp.status}")
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"LINE Push 失敗（HTTP {e.code}）：{err_body}") from e
+        raise RuntimeError(f"LINE {SEND_MODE} 失敗（HTTP {e.code}）：{err_body}") from e
 
 
 def run_book_mode():
@@ -167,7 +177,7 @@ def run_book_mode():
     header = (
         f"📚 今日連載｜{display_book}\n"
         f"進度：{batch_dir.name}（第 {idx + 1}／{len(batches)} 批，共 {len(pngs)} 張）\n"
-        f"可直接全選轉傳到同學群組！"
+        f"早安！一起吸收今天的 4 張卡片吧 ✨"
     )
     messages = [{"type": "text", "text": header}]
     for img in pngs:
