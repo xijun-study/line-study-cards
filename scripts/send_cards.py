@@ -2,8 +2,8 @@
 """
 LINE 自動發卡腳本（透過 GitHub Actions 定時執行）
 模式：
-  python3 scripts/send_cards.py book    -> 每天早上 07:00 照順序發送同一本書的下一批（最多 4 張）
-  python3 scripts/send_cards.py random  -> 每天傍晚 17:30 從全部卡片隨機抽 4 張複習
+  python3 scripts/send_cards.py book    -> 每天早上 07:00 照順序發送同一本書的下一批（最多 4 張），剩 <= 2 批時於同則訊息內提醒（0 額外額度）
+  python3 scripts/send_cards.py random  -> 每天傍晚 17:30 隨機抽 4 張複習，保證全部卡片跑完一輪後才進入下一輪重複
 """
 import json
 import os
@@ -34,14 +34,15 @@ def natural_key(text: str):
 def load_state() -> dict:
     if STATE_FILE.exists():
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {
-        "current_book": "",
-        "next_batch_index": 0,
-        "completed_books": [],
-        "notified_all_done": False,
-        "recent_random": [],
-    }
+            state = json.load(f)
+    else:
+        state = {}
+    state.setdefault("current_book", "")
+    state.setdefault("next_batch_index", 0)
+    state.setdefault("completed_books", [])
+    state.setdefault("recent_random", [])
+    state.setdefault("review_round", 1)
+    return state
 
 
 def save_state(state: dict):
@@ -78,6 +79,19 @@ def list_pngs(directory: Path) -> list[Path]:
 
 def clean_book_name(folder_name: str) -> str:
     return re.sub(r"_完整長圖$", "", folder_name)
+
+
+def count_remaining_batches_after_today(books: list[Path], completed: set[str], current_book: str, current_idx: int) -> int:
+    total_left = 0
+    for b in books:
+        if b.name in completed:
+            continue
+        batches = list_batches(b)
+        if b.name == current_book:
+            total_left += max(0, len(batches) - (current_idx + 1))
+        else:
+            total_left += len(batches)
+    return total_left
 
 
 def push_line_messages(messages: list[dict]):
@@ -120,7 +134,7 @@ def run_book_mode():
     state = load_state()
     books = list_books()
     if not books:
-        print("cards/ 目錄內尚無任何書籍資料夾，略過發送。")
+        print("cards/ 目錄內尚無任何書籍資料夾，略過發送（不消耗額度）。")
         return
 
     book_names = [b.name for b in books]
@@ -131,22 +145,12 @@ def run_book_mode():
     if not current_book or current_book not in book_names or current_book in completed:
         next_books = [name for name in book_names if name not in completed]
         if not next_books:
-            if not state.get("notified_all_done", False):
-                push_line_messages([
-                    {
-                        "type": "text",
-                        "text": "🎉 目前雲端裡的所有書籍批次都已連載完畢！\n等你轉出新書並同步上來，每天早上 07:00 就會自動接著發送喔～",
-                    }
-                ])
-                state["notified_all_done"] = True
-                save_state(state)
-            else:
-                print("所有書籍皆已發完，等待新書同步。")
+            # 靜默暫停，不額外發訊息浪費 LINE 額度
+            print("所有書籍皆已連載完畢，靜默等待新書同步（0 額度消耗）。")
             return
         current_book = next_books[0]
         state["current_book"] = current_book
         state["next_batch_index"] = 0
-        state["notified_all_done"] = False
 
     book_dir = CARDS_DIR / current_book
     batches = list_batches(book_dir)
@@ -161,7 +165,6 @@ def run_book_mode():
         state["current_book"] = ""
         state["next_batch_index"] = 0
         save_state(state)
-        # 遞迴檢查是否有下一本新書可接續發送
         run_book_mode()
         return
 
@@ -174,10 +177,19 @@ def run_book_mode():
         return
 
     display_book = clean_book_name(current_book)
+    remaining_after_today = count_remaining_batches_after_today(books, completed, current_book, idx)
+
+    reminder = ""
+    if remaining_after_today == 0:
+        reminder = "\n\n⚠️ 提醒：今天是雲端最後 1 批新書！記得轉新書上傳，否則明天起早上 07:00 會自動暫停（不浪費額度）。"
+    elif remaining_after_today <= 2:
+        reminder = f"\n\n⚠️ 提醒：雲端新書庫存只剩最後 {remaining_after_today} 天份，記得找時間轉新書上傳喔！"
+
     header = (
         f"📚 今日連載｜{display_book}\n"
         f"進度：{batch_dir.name}（第 {idx + 1}／{len(batches)} 批，共 {len(pngs)} 張）\n"
-        f"早安！一起吸收今天的 4 張卡片吧 ✨"
+        f"早安！一起吸收今天的 {len(pngs)} 張卡片吧 ✨"
+        f"{reminder}"
     )
     messages = [{"type": "text", "text": header}]
     for img in pngs:
@@ -198,9 +210,8 @@ def run_book_mode():
         state["next_batch_index"] = 0
     else:
         state["next_batch_index"] = idx + 1
-    state["notified_all_done"] = False
     save_state(state)
-    print(f"已發送 {display_book} - {batch_dir.name}（{len(pngs)} 張）")
+    print(f"已發送 {display_book} - {batch_dir.name}（{len(pngs)} 張），剩餘庫存 {remaining_after_today} 批")
 
 
 def run_random_mode():
@@ -217,18 +228,35 @@ def run_random_mode():
         print("cards/ 目錄內尚無任何 PNG 卡片。")
         return
 
+    total_cards = len(all_pngs)
+    pick_count = min(4, total_cards)
     recent = set(state.get("recent_random", []))
-    candidates = [p for p in all_pngs if p.relative_to(ROOT).as_posix() not in recent]
+    review_round = int(state.get("review_round", 1))
 
-    # 如果還沒抽過的卡片不足 4 張，就重置記錄重新一輪（避免沒卡可抽）
-    if len(candidates) < min(4, len(all_pngs)):
-        recent = set()
-        candidates = list(all_pngs)
+    unseen = [p for p in all_pngs if p.relative_to(ROOT).as_posix() not in recent]
 
-    pick_count = min(4, len(candidates))
-    chosen = random.sample(candidates, pick_count)
+    if len(unseen) >= pick_count:
+        chosen = random.sample(unseen, pick_count)
+        for img in chosen:
+            recent.add(img.relative_to(ROOT).as_posix())
+        round_note = f"第 {review_round} 輪（{len(recent)}／{total_cards} 張）"
+        if len(recent) >= total_cards:
+            recent = set()
+            review_round += 1
+            round_note += " 🎉 本輪全部複習完畢，明天進入下一輪！"
+    else:
+        # 先把本輪最後剩下的幾張全抽完，不足 4 張的部分從新一輪補齊（絕不漏掉任何一張！）
+        chosen = list(unseen)
+        random.shuffle(chosen)
+        review_round += 1
+        need_more = pick_count - len(chosen)
+        already_picked = {p.relative_to(ROOT).as_posix() for p in chosen}
+        fresh_pool = [p for p in all_pngs if p.relative_to(ROOT).as_posix() not in already_picked]
+        extra = random.sample(fresh_pool, min(need_more, len(fresh_pool)))
+        chosen.extend(extra)
+        recent = {img.relative_to(ROOT).as_posix() for img in extra}
+        round_note = f"進入第 {review_round} 輪（{len(recent)}／{total_cards} 張）"
 
-    # 整理來源書名清單
     book_summary = []
     for i, img in enumerate(chosen, 1):
         rel_parts = img.relative_to(CARDS_DIR).parts
@@ -236,7 +264,7 @@ def run_random_mode():
         cname = re.sub(r"^\d+_", "", img.stem)
         book_summary.append(f"{i}. {bname}｜{cname}")
 
-    header = "🧠 晚餐複習時間｜今日隨機 4 張卡片\n" + "\n".join(book_summary)
+    header = f"🧠 晚餐複習時間｜{round_note}\n" + "\n".join(book_summary)
     messages = [{"type": "text", "text": header}]
     for img in chosen:
         url = raw_url(img)
@@ -248,11 +276,10 @@ def run_random_mode():
 
     push_line_messages(messages)
 
-    for img in chosen:
-        recent.add(img.relative_to(ROOT).as_posix())
     state["recent_random"] = sorted(recent)
+    state["review_round"] = review_round
     save_state(state)
-    print(f"已隨機發送 {len(chosen)} 張複習卡片。")
+    print(f"已隨機發送 {len(chosen)} 張複習卡片（{round_note}）。")
 
 
 def main():
