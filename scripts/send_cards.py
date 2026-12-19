@@ -48,6 +48,7 @@ def load_state() -> dict:
     state.setdefault("current_book", "")
     state.setdefault("next_batch_index", 0)
     state.setdefault("completed_books", [])
+    state.setdefault("book_queue", [])
     state.setdefault("recent_random", [])
     state.setdefault("review_round", 1)
     return state
@@ -219,14 +220,18 @@ def run_book_mode():
     completed = set(state.get("completed_books", []))
     current_book = state.get("current_book", "")
 
+    # 若目前書籍不存在，或已經完成，優先依照 book_queue 順序挑選下一本未完成的書
     if not current_book or current_book not in book_names or current_book in completed:
-        next_books = [name for name in book_names if name not in completed]
+        queue = [name for name in state.get("book_queue", []) if name in book_names and name not in completed]
+        remaining_books = [name for name in book_names if name not in completed and name not in queue]
+        next_books = queue + remaining_books
         if not next_books:
             print("所有書籍皆已連載完畢，靜默等待新書同步（0 額度消耗）。")
             return
         current_book = next_books[0]
         state["current_book"] = current_book
         state["next_batch_index"] = 0
+        state["book_queue"] = [name for name in state.get("book_queue", []) if name != current_book]
 
     book_dir = CARDS_DIR / current_book
     batches = list_batches(book_dir)
