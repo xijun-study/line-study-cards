@@ -450,10 +450,11 @@ def run_weekend_theme_mode(state: dict, all_quotes: list[dict]) -> bool:
     if not embeds:
         return False
 
-    # 第 5 張卡片：跨書總結 + 群組實戰思考題
-    summary_desc = f"{theme['synthesis']}\n\n{theme['question']}"
+    # 第 5 張卡片：跨書碰撞總結 + 一句碰撞結論（純知識碰撞，不設問答）
+    takeaway = theme.get("takeaway") or theme.get("question", "")
+    summary_desc = f"{theme['synthesis']}\n\n{takeaway}".strip()
     embeds.append({
-        "title": f"🧠 跨書總結｜{theme['title']}",
+        "title": f"🧠 跨書碰撞總結｜{theme['title']}",
         "description": summary_desc,
         "color": 0x6C5CE7,
         "footer": {"text": "週末跨書主題特輯｜把不同作者的底層心法串成一張知識網"},
