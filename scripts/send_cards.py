@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CARDS_DIR = ROOT / "cards"
 QUOTES_FILE = ROOT / "quotes.json"
+THEMES_FILE = ROOT / "themes.json"
 STATE_FILE = ROOT / "state.json"
 
 REPO_OWNER = os.environ.get("GITHUB_REPOSITORY", "xijun-study/line-study-cards")
@@ -36,6 +37,8 @@ DISCORD_RANDOM_WEBHOOK = os.environ.get("DISCORD_RANDOM_WEBHOOK_URL", "").strip(
 DISCORD_QUOTES_WEBHOOK = os.environ.get("DISCORD_QUOTES_WEBHOOK_URL", "").strip()
 
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+FORCE_WEEKEND_THEME = os.environ.get("FORCE_WEEKEND_THEME", "").strip().lower()
+# 可設為 "true"/"1" 強制跑週末特輯，或 "false"/"0" 強制跑平日版，留空則依台北時間週六日自動切換
 
 
 def natural_key(text: str):
@@ -398,6 +401,77 @@ def push_discord_embeds(webhook_url: str, content: str, embeds: list[dict]):
         raise RuntimeError(f"Discord 原文精選發送失敗（HTTP {e.code}）：{err_body}") from e
 
 
+def run_weekend_theme_mode(state: dict, all_quotes: list[dict]) -> bool:
+    """週末跨書主題特輯（每週六、日自動觸發，不消耗平日輪播進度）"""
+    if not THEMES_FILE.exists():
+        return False
+    themes = json.loads(THEMES_FILE.read_text(encoding="utf-8"))
+    if not themes:
+        return False
+
+    quote_map = {q["id"]: q for q in all_quotes}
+    total_themes = len(themes)
+    recent_themes = set(state.get("recent_themes", []))
+    themes_round = int(state.get("themes_round", 1))
+
+    unseen = [t for t in themes if t["id"] not in recent_themes]
+    if not unseen:
+        recent_themes = set()
+        themes_round += 1
+        unseen = list(themes)
+
+    theme = unseen[0]
+    recent_themes.add(theme["id"])
+    round_note = f"第 {themes_round} 輪（{len(recent_themes)}／{total_themes} 檔）"
+    if len(recent_themes) >= total_themes:
+        recent_themes = set()
+        themes_round += 1
+        round_note += " 🎉 本輪特輯全部播畢，下週末進入新一輪！"
+
+    cat_style = {
+        "認知破局": ("🔍 認知破局", 0xD4A373),
+        "故事比喻": ("🎭 故事比喻", 0xC68B59),
+        "人生哲學": ("🌿 人生哲學", 0x4A7C59),
+    }
+
+    embeds = []
+    for qid in theme.get("quote_ids", []):
+        q = quote_map.get(qid)
+        if not q:
+            continue
+        badge, color = cat_style.get(q.get("category", ""), ("📖 原文精選", 0x8C6D46))
+        embeds.append({
+            "title": f"{badge}｜{q['book']}・{q['topic']}",
+            "description": q["text"],
+            "color": color,
+            "footer": {"text": f"出處：{q['source']}"},
+        })
+
+    if not embeds:
+        return False
+
+    # 第 5 張卡片：跨書總結 + 群組實戰思考題
+    summary_desc = f"{theme['synthesis']}\n\n{theme['question']}"
+    embeds.append({
+        "title": f"🧠 跨書總結｜{theme['title']}",
+        "description": summary_desc,
+        "color": 0x6C5CE7,
+        "footer": {"text": "週末跨書主題特輯｜把不同作者的底層心法串成一張知識網"},
+    })
+
+    header = (
+        f"⚡ **週末跨書主題特輯｜{theme['title']}**（{round_note}）\n"
+        f"> {theme['subtitle']}"
+    )
+    push_discord_embeds(DISCORD_QUOTES_WEBHOOK, header, embeds)
+
+    state["recent_themes"] = sorted(recent_themes)
+    state["themes_round"] = themes_round
+    save_state(state)
+    print(f"已發送週末跨書主題特輯：{theme['title']}（{round_note}）。")
+    return True
+
+
 def run_quotes_mode():
     state = load_state()
     if not QUOTES_FILE.exists():
@@ -407,6 +481,16 @@ def run_quotes_mode():
     all_quotes = json.loads(QUOTES_FILE.read_text(encoding="utf-8"))
     if not all_quotes:
         print("quotes.json 內無原文段落。")
+        return
+
+    tw_now = datetime.now(timezone(timedelta(hours=8)))
+    is_weekend = tw_now.weekday() in (5, 6)  # 5=週六, 6=週日
+    if FORCE_WEEKEND_THEME in ("1", "true", "yes", "on"):
+        is_weekend = True
+    elif FORCE_WEEKEND_THEME in ("0", "false", "no", "off"):
+        is_weekend = False
+
+    if is_weekend and run_weekend_theme_mode(state, all_quotes):
         return
 
     total_quotes = len(all_quotes)
@@ -464,12 +548,22 @@ def run_quotes_mode():
     embeds = []
     for q in chosen:
         badge, color = cat_style.get(q.get("category", ""), ("📖 原文精選", 0x8C6D46))
-        embeds.append({
+        embed = {
             "title": f"{badge}｜{q['book']}・{q['topic']}",
             "description": q["text"],
             "color": color,
             "footer": {"text": f"出處：{q['source']}"},
-        })
+        }
+        cross_link = (q.get("cross_link") or "").strip()
+        if cross_link:
+            embed["fields"] = [
+                {
+                    "name": "🔗 跨書聯想",
+                    "value": cross_link,
+                    "inline": False,
+                }
+            ]
+        embeds.append(embed)
 
     header = f"✨ **午休原文精選｜今日 {len(chosen)} 段好句**（{round_note}）"
     push_discord_embeds(DISCORD_QUOTES_WEBHOOK, header, embeds)
