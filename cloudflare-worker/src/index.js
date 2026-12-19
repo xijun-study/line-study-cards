@@ -1,5 +1,5 @@
 /**
- * Discord 讀書卡片小測驗＋遊戲化排行榜 Cloudflare Worker v2.0
+ * Discord 讀書卡片小測驗＋遊戲化排行榜 Cloudflare Worker v3.0
  *
  * 功能：
  *   - 每日測驗 & 週末大挑戰（交卷制：全部答完一次公布完整成績單與逐題解析）
@@ -8,6 +8,7 @@
  *   - /practice [book] : 隨時單人刷題 3 題（私密原地翻頁，不影響週榜）
  *   - /wrong           : 個人錯題本重考（連續答對 2 次移出錯題本，私密原地翻頁）
  *   - /duel @user [book] : 雙人 PK 決鬥（公開戰帖＋雙方私密作答同 3 題，同分比速度）
+ *   - GET / 或 /board    : 免費專屬網頁儀表板（即時榜單、各書正確率、全群魔王題 Top 5 防暴雷）
  *
  * 綁定需求：
  *   KV Namespace: QUIZ_KV
@@ -407,13 +408,15 @@ async function handleOfficialQuizButton(interaction, env, parts) {
     });
   }
 
-  // 全部答完 → 交卷計分＋寫入錯題本＋頒發徽章
+  // 全部答完 → 交卷計分＋寫入錯題本＋頒發徽章＋更新全群魔王題統計
   const profile = ensureProfile(existingProfile, displayName);
   let correctCount = 0;
+  const statsUpdates = [];
   for (const q of round.questions) {
     const ok = prog.answers[String(q.q_index)] === q.answer;
     if (ok) correctCount += 1;
     recordWrongBank(profile, q.id, ok, false);
+    statsUpdates.push({ q, ok });
   }
 
   const ptsPerQ = round.points_per_question || (round.is_weekend ? 20 : 10);
@@ -463,10 +466,26 @@ async function handleOfficialQuizButton(interaction, env, parts) {
   prog.totalEarned = totalEarned;
   prog.submittedAt = nowMs;
 
-  const [totalLb, weekLb] = await Promise.all([
+  const [totalLb, weekLb, qStats] = await Promise.all([
     getKVJson(env.QUIZ_KV, "lb:total", {}),
     getKVJson(env.QUIZ_KV, `lb:week:${weekId}`, {}),
+    getKVJson(env.QUIZ_KV, "stats:questions", {}),
   ]);
+
+  for (const { q, ok } of statsUpdates) {
+    if (!q.id) continue;
+    const prev = qStats[q.id] || {
+      book: q.book || "未分類",
+      card_title: q.card_title || "",
+      attempts: 0,
+      wrong: 0,
+    };
+    prev.book = q.book || prev.book;
+    prev.card_title = q.card_title || prev.card_title;
+    prev.attempts = (prev.attempts || 0) + 1;
+    if (!ok) prev.wrong = (prev.wrong || 0) + 1;
+    qStats[q.id] = prev;
+  }
 
   totalLb[userId] = {
     name: displayName,
@@ -490,6 +509,7 @@ async function handleOfficialQuizButton(interaction, env, parts) {
     env.QUIZ_KV.put(userKey, JSON.stringify(profile)),
     env.QUIZ_KV.put("lb:total", JSON.stringify(totalLb)),
     env.QUIZ_KV.put(`lb:week:${weekId}`, JSON.stringify(weekLb), { expirationTtl: 60 * 60 * 24 * 60 }),
+    env.QUIZ_KV.put("stats:questions", JSON.stringify(qStats)),
   ]);
 
   return jsonResponse({
@@ -1208,9 +1228,23 @@ async function handleAdminRegisterRound(request, env) {
   if (!body.round_id || !Array.isArray(body.questions) || body.questions.length === 0) {
     return jsonResponse({ error: "Missing required fields: round_id, questions" }, 400);
   }
-  await env.QUIZ_KV.put(`round:${body.round_id}`, JSON.stringify(body), {
-    expirationTtl: 60 * 60 * 24 * 30,
-  });
+  const activeMap = (await getKVJson(env.QUIZ_KV, "active:questions", {})) || {};
+  const nowMs = Date.now();
+  for (const [k, exp] of Object.entries(activeMap)) {
+    if (!exp || exp <= nowMs) delete activeMap[k];
+  }
+  const expiresAt = body.expires_at || nowMs + 24 * 60 * 60 * 1000;
+  for (const q of body.questions) {
+    if (q.id) {
+      activeMap[q.id] = Math.max(activeMap[q.id] || 0, expiresAt);
+    }
+  }
+  await Promise.all([
+    env.QUIZ_KV.put(`round:${body.round_id}`, JSON.stringify(body), {
+      expirationTtl: 60 * 60 * 24 * 30,
+    }),
+    env.QUIZ_KV.put("active:questions", JSON.stringify(activeMap)),
+  ]);
   return jsonResponse({ ok: true, round_id: body.round_id, count: body.questions.length });
 }
 
@@ -1240,12 +1274,368 @@ async function handleAdminLeaderboard(request, env) {
   });
 }
 
+/** 公開網頁儀表板 JSON 資料（含魔王題防暴雷遮罩，不暴露個資與個人錯題） */
+async function handleBoardApi(env) {
+  const weekId = getCurrentTaiwanWeekId();
+  const nowMs = Date.now();
+  const [weekLb, totalLb, qStats, activeMap, bank] = await Promise.all([
+    getKVJson(env.QUIZ_KV, `lb:week:${weekId}`, {}),
+    getKVJson(env.QUIZ_KV, "lb:total", {}),
+    getKVJson(env.QUIZ_KV, "stats:questions", {}),
+    getKVJson(env.QUIZ_KV, "active:questions", {}),
+    getKVJson(env.QUIZ_KV, "question_bank", []),
+  ]);
+
+  const weekly = sortLeaderboardEntries(weekLb).slice(0, 10).map((e) => ({
+    name: e.name,
+    score: e.score || 0,
+    answered: e.answered || 0,
+    correct: e.correct || 0,
+    rate: e.answered ? Math.round((e.correct / e.answered) * 100) : 0,
+    streak: e.streak || 0,
+    badge_count: e.badge_count || 0,
+  }));
+
+  const total = sortLeaderboardEntries(totalLb).slice(0, 10).map((e) => ({
+    name: e.name,
+    score: e.score || 0,
+    answered: e.answered || 0,
+    correct: e.correct || 0,
+    rate: e.answered ? Math.round((e.correct / e.answered) * 100) : 0,
+    streak: e.streak || 0,
+    badge_count: e.badge_count || 0,
+  }));
+
+  const weeklyAnswers = Object.values(weekLb).reduce((acc, e) => acc + (e.answered || 0), 0);
+  const totalAnswers = Object.values(totalLb).reduce((acc, e) => acc + (e.answered || 0), 0);
+  const totalCorrect = Object.values(totalLb).reduce((acc, e) => acc + (e.correct || 0), 0);
+  const avgAccuracy = totalAnswers ? Math.round((totalCorrect / totalAnswers) * 100) : 0;
+
+  const qById = new Map((Array.isArray(bank) ? bank : []).map((q) => [q.id, q]));
+
+  // 各書平均正確率
+  const bookAgg = {};
+  for (const st of Object.values(qStats)) {
+    const b = st.book || "未分類";
+    if (!bookAgg[b]) bookAgg[b] = { book: b, attempts: 0, wrong: 0 };
+    bookAgg[b].attempts += st.attempts || 0;
+    bookAgg[b].wrong += st.wrong || 0;
+  }
+  const books = Object.values(bookAgg)
+    .map((b) => ({
+      book: b.book,
+      attempts: b.attempts,
+      accuracy: b.attempts ? Math.round(((b.attempts - b.wrong) / b.attempts) * 100) : 0,
+    }))
+    .sort((a, b) => b.accuracy - a.accuracy);
+
+  // 全群魔王題 Top 5（進行中題目只秀書名＋錯誤率，絕不暴雷！）
+  const hardQuestions = Object.entries(qStats)
+    .filter(([, st]) => (st.attempts || 0) >= 1 && (st.wrong || 0) > 0)
+    .map(([id, st]) => {
+      const expiresAt = activeMap[id] || 0;
+      const isLocked = expiresAt > nowMs;
+      const missRate = Math.round((st.wrong / st.attempts) * 100);
+      const qData = qById.get(id);
+      if (isLocked) {
+        return {
+          id,
+          book: st.book || qData?.book || "讀書卡片",
+          attempts: st.attempts,
+          wrong: st.wrong,
+          missRate,
+          locked: true,
+        };
+      }
+      return {
+        id,
+        book: st.book || qData?.book || "讀書卡片",
+        card_title: st.card_title || qData?.card_title || "",
+        attempts: st.attempts,
+        wrong: st.wrong,
+        missRate,
+        locked: false,
+        question: qData?.question || "",
+        answer: qData?.answer || "",
+        answer_text: qData?.options?.[qData.answer] || "",
+        explanation: qData?.explanation || "",
+      };
+    })
+    .sort((a, b) => {
+      if (b.missRate !== a.missRate) return b.missRate - a.missRate;
+      return b.wrong - a.wrong;
+    })
+    .slice(0, 5);
+
+  return jsonResponse({
+    week_id: weekId,
+    updated_at: new Date(nowMs).toISOString(),
+    overview: {
+      weekly_answers: weeklyAnswers,
+      participants: Object.keys(totalLb).length,
+      avg_accuracy: avgAccuracy,
+      bank_count: Array.isArray(bank) ? bank.length : 0,
+    },
+    weekly,
+    total,
+    books,
+    hard_questions: hardQuestions,
+  });
+}
+
+const BOARD_HTML = `<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🦉 讀書卡片小測驗｜即時排行榜儀表板</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --bg-card: #1e293b;
+    --bg-soft: #273549;
+    --border: rgba(148, 163, 184, 0.16);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --gold: #f59e0b;
+    --indigo: #818cf8;
+    --green: #34d399;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", sans-serif;
+    background: radial-gradient(circle at top right, #1e1b4b 0%, var(--bg) 45%, #090d16 100%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 24px 16px 60px;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 22px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .owl {
+    width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center;
+    font-size: 26px; background: linear-gradient(135deg, #4f46e5, #f59e0b);
+    box-shadow: 0 8px 24px rgba(79, 70, 229, 0.35);
+  }
+  h1 { font-size: 1.35rem; font-weight: 800; letter-spacing: 0.02em; }
+  .subtitle { font-size: 0.85rem; color: var(--muted); }
+  .pill {
+    font-size: 0.8rem; color: #fde68a; background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35); padding: 6px 12px; border-radius: 999px;
+  }
+  .grid4 {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px;
+  }
+  @media (max-width: 640px) { .grid4 { grid-template-columns: repeat(2, 1fr); } }
+  .stat {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px;
+  }
+  .stat .label { font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; }
+  .stat .val { font-size: 1.65rem; font-weight: 800; color: var(--text); }
+  .stat .val.gold { color: var(--gold); }
+  .stat .val.green { color: var(--green); }
+  .stat .val.indigo { color: var(--indigo); }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 18px;
+    padding: 20px; margin-bottom: 18px;
+  }
+  .card-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-bottom: 14px;
+  }
+  .card h2 { font-size: 1.08rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .tabs {
+    display: inline-flex; background: var(--bg); border-radius: 10px; padding: 3px;
+    border: 1px solid var(--border);
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--muted); font-size: 0.85rem;
+    padding: 6px 14px; border-radius: 8px; cursor: pointer; font-weight: 600;
+  }
+  .tab.active { background: var(--indigo); color: #0f172a; }
+  .rank-list { display: flex; flex-direction: column; gap: 8px; }
+  .rank-row {
+    display: flex; align-items: center; gap: 12px; padding: 12px 14px;
+    border-radius: 12px; background: var(--bg-soft); border: 1px solid transparent;
+  }
+  .rank-row.top1 { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); }
+  .medal { width: 32px; text-align: center; font-size: 1.15rem; font-weight: 800; }
+  .r-main { flex: 1; min-width: 0; }
+  .r-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .r-meta { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+  .r-score { font-size: 1.08rem; font-weight: 800; color: var(--gold); white-space: nowrap; }
+  .bar-item { margin-bottom: 12px; }
+  .bar-item:last-child { margin-bottom: 0; }
+  .bar-top { display: flex; justify-content: space-between; font-size: 0.9rem; margin-bottom: 5px; }
+  .bar-track { height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #6366f1, #34d399); border-radius: 999px; }
+  .hard-item {
+    background: var(--bg-soft); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px; margin-bottom: 10px;
+  }
+  .hard-item:last-child { margin-bottom: 0; }
+  .hard-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge-err {
+    font-size: 0.78rem; font-weight: 700; color: #fecaca;
+    background: rgba(239, 68, 68, 0.18); border: 1px solid rgba(239, 68, 68, 0.4);
+    padding: 3px 9px; border-radius: 999px;
+  }
+  .badge-lock {
+    font-size: 0.75rem; color: #fde68a; background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35); padding: 2px 8px; border-radius: 999px;
+  }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; font-size: 0.85rem; color: var(--indigo); font-weight: 600; }
+  .ans-box {
+    margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.65); font-size: 0.88rem; color: #e2e8f0;
+  }
+  .empty { color: var(--muted); font-size: 0.9rem; padding: 12px 0; text-align: center; }
+  footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="owl">🦉</div>
+      <div>
+        <h1>讀書卡片小測驗｜即時排行榜</h1>
+        <div class="subtitle">只顯示公開戰績與全群統計，保護個人答題隱私</div>
+      </div>
+    </div>
+    <div class="pill" id="weekPill">載入中...</div>
+  </header>
+
+  <section class="grid4">
+    <div class="stat"><div class="label">📅 本週總作答題次</div><div class="val indigo" id="sWeekly">-</div></div>
+    <div class="stat"><div class="label">👥 累計參與人數</div><div class="val" id="sUsers">-</div></div>
+    <div class="stat"><div class="label">🎯 全群平均正確率</div><div class="val green" id="sAcc">-</div></div>
+    <div class="stat"><div class="label">📚 雲端題庫總題數</div><div class="val gold" id="sBank">-</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>🏆 讀書測驗排行榜 Top 10</h2>
+      <div class="tabs">
+        <button class="tab active" id="tabWeek" onclick="switchTab('week')">本週榜</button>
+        <button class="tab" id="tabTotal" onclick="switchTab('total')">歷史總榜</button>
+      </div>
+    </div>
+    <div class="rank-list" id="rankList"><div class="empty">讀取榜單中...</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>📚 各書平均正確率</h2></div>
+    <div id="bookList"><div class="empty">統計資料累積中...</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>💀 全群魔王題 Top 5</h2>
+      <span class="subtitle">進行中題目自動防暴雷 🔒</span>
+    </div>
+    <div id="hardList"><div class="empty">統計資料累積中...</div></div>
+  </section>
+
+  <footer>
+    Discord 指令：<code>/rank</code> 排行榜 · <code>/me</code> 戰績與徽章 · <code>/practice</code> 刷題 · <code>/wrong</code> 錯題本 · <code>/duel</code> 雙人 PK
+  </footer>
+</div>
+<script>
+let DATA = null;
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function renderRank(mode) {
+  const list = (DATA && DATA[mode]) || [];
+  const el = document.getElementById('rankList');
+  if (!list.length) {
+    el.innerHTML = '<div class="empty">目前還沒有作答紀錄，快回 Discord 搶頭香吧！</div>';
+    return;
+  }
+  const medals = ['🥇', '🥈', '🥉'];
+  el.innerHTML = list.map((u, i) => {
+    const m = medals[i] || (i + 1);
+    const meta = ['正確率 ' + u.rate + '%', u.streak ? '🔥 ' + u.streak + ' 天' : '', u.badge_count ? '🏅 ' + u.badge_count + ' 徽章' : ''].filter(Boolean).join(' · ');
+    return '<div class="rank-row ' + (i === 0 ? 'top1' : '') + '">' +
+      '<div class="medal">' + m + '</div>' +
+      '<div class="r-main"><div class="r-name">' + esc(u.name) + '</div><div class="r-meta">' + esc(meta) + '</div></div>' +
+      '<div class="r-score">' + u.score + ' 分</div></div>';
+  }).join('');
+}
+function switchTab(mode) {
+  document.getElementById('tabWeek').classList.toggle('active', mode === 'week');
+  document.getElementById('tabTotal').classList.toggle('active', mode === 'total');
+  renderRank(mode);
+}
+async function loadBoard() {
+  const res = await fetch('/api/board');
+  DATA = await res.json();
+  document.getElementById('weekPill').textContent = '📅 ' + DATA.week_id + ' 即時更新';
+  document.getElementById('sWeekly').textContent = DATA.overview.weekly_answers;
+  document.getElementById('sUsers').textContent = DATA.overview.participants;
+  document.getElementById('sAcc').textContent = DATA.overview.avg_accuracy + '%';
+  document.getElementById('sBank').textContent = DATA.overview.bank_count;
+  renderRank('week');
+
+  const bookEl = document.getElementById('bookList');
+  if (!DATA.books.length) {
+    bookEl.innerHTML = '<div class="empty">完成一次正式測驗後，這裡就會自動出現各書正確率！</div>';
+  } else {
+    bookEl.innerHTML = DATA.books.map(b =>
+      '<div class="bar-item"><div class="bar-top"><span>' + esc(b.book) + '</span><span><b>' + b.accuracy + '%</b>（' + b.attempts + ' 題次）</span></div>' +
+      '<div class="bar-track"><div class="bar-fill" style="width:' + b.accuracy + '%"></div></div></div>'
+    ).join('');
+  }
+
+  const hardEl = document.getElementById('hardList');
+  if (!DATA.hard_questions.length) {
+    hardEl.innerHTML = '<div class="empty">目前還沒有出現錯題紀錄，大家太強啦！🎉</div>';
+  } else {
+    hardEl.innerHTML = DATA.hard_questions.map((q, i) => {
+      if (q.locked) {
+        return '<div class="hard-item"><div class="hard-top"><b>#' + (i + 1) + ' ' + esc(q.book) + '</b><span><span class="badge-err">答錯率 ' + q.missRate + '%（' + q.wrong + '/' + q.attempts + '）</span> <span class="badge-lock">🔒 進行中不暴雷</span></span></div><div class="r-meta" style="margin-top:6px;">本題尚未截止，截止後將自動開放查看正解與解析。</div></div>';
+      }
+      return '<div class="hard-item"><div class="hard-top"><b>#' + (i + 1) + ' ' + esc(q.book) + (q.card_title ? '｜' + esc(q.card_title) : '') + '</b><span class="badge-err">答錯率 ' + q.missRate + '%（' + q.wrong + '/' + q.attempts + '）</span></div>' +
+        '<details><summary>展開查看題目、正解與解析</summary><div class="ans-box">' +
+        (q.question ? '<div style="margin-bottom:6px;"><b>題目：</b>' + esc(q.question) + '</div>' : '') +
+        (q.answer ? '<div style="margin-bottom:6px;color:#34d399;"><b>正解：' + esc(q.answer) + '</b> ' + esc(q.answer_text) + '</div>' : '') +
+        (q.explanation ? '<div><b>💡 解析：</b>' + esc(q.explanation) + '</div>' : '<div>完成題庫同步後即可顯示完整解析。</div>') +
+        '</div></details></div>';
+    }).join('');
+  }
+}
+loadBoard().catch(() => {
+  document.getElementById('rankList').innerHTML = '<div class="empty">暫時無法載入資料，請稍後重新整理。</div>';
+});
+</script>
+</body>
+</html>`;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({ ok: true, service: "discord-study-quiz-worker", version: "2.0" });
+      return jsonResponse({ ok: true, service: "discord-study-quiz-worker", version: "3.0" });
+    }
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/board")) {
+      return new Response(BOARD_HTML, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/board") {
+      return handleBoardApi(env);
     }
 
     if (request.method === "POST" && url.pathname === "/admin/register-round") {
