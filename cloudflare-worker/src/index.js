@@ -290,8 +290,9 @@ function buildScorecardEmbed(round, prog, profile, weekId, isReplay = false, new
     const statusIcon = ok ? "✅" : "❌";
     const fieldValue = [
       `💡 **解析**：${q.explanation}`,
+      q.action ? `🎯 **每日小行動**：${q.action}` : null,
       `📖 *來源：${q.book}〈${q.card_title}〉*`,
-    ].join("\n");
+    ].filter(Boolean).join("\n");
     return {
       name: `第 ${q.q_index} 題 ${statusIcon} 你選 ${chosen}（正解：${q.answer}）`,
       value: fieldValue.slice(0, 1020),
@@ -713,7 +714,11 @@ async function handlePrivateQuizButton(interaction, env, parts) {
 
     return {
       name: `第 ${idx + 1} 題 ${ok ? "✅" : "❌"} 你選 ${chosen}（正解：${q.answer}）${extraTag}`,
-      value: `💡 **解析**：${q.explanation}\n📖 *來源：${q.book}〈${q.card_title}〉*`.slice(0, 1020),
+      value: [
+        `💡 **解析**：${q.explanation}`,
+        q.action ? `🎯 **每日小行動**：${q.action}` : null,
+        `📖 *來源：${q.book}〈${q.card_title}〉*`,
+      ].filter(Boolean).join("\n").slice(0, 1020),
       inline: false,
     };
   });
@@ -1004,7 +1009,11 @@ async function handleDuelAnswerButton(interaction, env, parts) {
     recordWrongBank(profile, q.id, ok, false);
     return {
       name: `第 ${idx + 1} 題 ${ok ? "✅" : "❌"} 你選 ${chosen}（正解：${q.answer}）`,
-      value: `💡 **解析**：${q.explanation}\n📖 *來源：${q.book}〈${q.card_title}〉*`.slice(0, 1020),
+      value: [
+        `💡 **解析**：${q.explanation}`,
+        q.action ? `🎯 **每日小行動**：${q.action}` : null,
+        `📖 *來源：${q.book}〈${q.card_title}〉*`,
+      ].filter(Boolean).join("\n").slice(0, 1020),
       inline: false,
     };
   });

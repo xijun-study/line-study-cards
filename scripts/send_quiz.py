@@ -254,6 +254,7 @@ def run_daily():
             "card_title": q["card_title"],
             "answer": q["answer"],
             "explanation": q["explanation"],
+            "action": q.get("action", ""),
         })
 
     register_round_on_worker({
@@ -353,6 +354,7 @@ def run_weekend():
             "card_title": q["card_title"],
             "answer": q["answer"],
             "explanation": q["explanation"],
+            "action": q.get("action", ""),
         })
 
     register_round_on_worker({
@@ -461,6 +463,7 @@ def run_sync_questions():
             "options": q["options"],
             "answer": q["answer"],
             "explanation": q["explanation"],
+            "action": q.get("action", ""),
         }
         for q in questions
     ]
