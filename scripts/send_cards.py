@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CARDS_DIR = ROOT / "cards"
+QUOTES_FILE = ROOT / "quotes.json"
 STATE_FILE = ROOT / "state.json"
 
 REPO_OWNER = os.environ.get("GITHUB_REPOSITORY", "xijun-study/line-study-cards")
@@ -32,6 +33,7 @@ SEND_MODE = os.environ.get("SEND_MODE", "broadcast").strip().lower()
 
 DISCORD_BOOK_WEBHOOK = os.environ.get("DISCORD_BOOK_WEBHOOK_URL", "").strip()
 DISCORD_RANDOM_WEBHOOK = os.environ.get("DISCORD_RANDOM_WEBHOOK_URL", "").strip()
+DISCORD_QUOTES_WEBHOOK = os.environ.get("DISCORD_QUOTES_WEBHOOK_URL", "").strip()
 
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 
@@ -52,6 +54,8 @@ def load_state() -> dict:
     state.setdefault("book_queue", [])
     state.setdefault("recent_random", [])
     state.setdefault("review_round", 1)
+    state.setdefault("recent_quotes", [])
+    state.setdefault("quotes_round", 1)
     return state
 
 
@@ -365,15 +369,105 @@ def run_random_mode():
     print(f"已隨機發送 {len(chosen)} 張複習卡片（{round_note}）。")
 
 
+def push_discord_embeds(webhook_url: str, content: str, embeds: list[dict]):
+    if not webhook_url:
+        print("未設定 DISCORD_QUOTES_WEBHOOK_URL，略過 Discord 原文精選。")
+        return
+
+    body_obj = {"content": content, "embeds": embeds}
+    if DRY_RUN:
+        print(f"=== DRY RUN DISCORD EMBEDS -> {webhook_url[:40]}... ===")
+        print(json.dumps(body_obj, ensure_ascii=False, indent=2))
+        return
+
+    payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "StudyCardsBot/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            print(f"Discord 原文精選 Embed 發送成功！HTTP {resp.status}")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Discord 原文精選發送失敗（HTTP {e.code}）：{err_body}") from e
+
+
+def run_quotes_mode():
+    state = load_state()
+    if not QUOTES_FILE.exists():
+        print("找不到 quotes.json，略過原文精選。")
+        return
+
+    all_quotes = json.loads(QUOTES_FILE.read_text(encoding="utf-8"))
+    if not all_quotes:
+        print("quotes.json 內無原文段落。")
+        return
+
+    total_quotes = len(all_quotes)
+    pick_count = min(4, total_quotes)
+    recent = set(state.get("recent_quotes", []))
+    quotes_round = int(state.get("quotes_round", 1))
+
+    unseen = [q for q in all_quotes if q["id"] not in recent]
+
+    if len(unseen) >= pick_count:
+        chosen = random.sample(unseen, pick_count)
+        for q in chosen:
+            recent.add(q["id"])
+        round_note = f"第 {quotes_round} 輪（{len(recent)}／{total_quotes} 段）"
+        if len(recent) >= total_quotes:
+            recent = set()
+            quotes_round += 1
+            round_note += " 🎉 本輪全部讀完，明天進入下一輪！"
+    else:
+        chosen = list(unseen)
+        random.shuffle(chosen)
+        quotes_round += 1
+        need_more = pick_count - len(chosen)
+        picked_ids = {q["id"] for q in chosen}
+        fresh_pool = [q for q in all_quotes if q["id"] not in picked_ids]
+        extra = random.sample(fresh_pool, min(need_more, len(fresh_pool)))
+        chosen.extend(extra)
+        recent = {q["id"] for q in extra}
+        round_note = f"進入第 {quotes_round} 輪（{len(recent)}／{total_quotes} 段）"
+
+    # 暖色紙張書摘色系（暖金、古銅、鼠尾草綠、琥珀）
+    palette = [0xD4A373, 0x8C6D46, 0x4A7C59, 0xC68B59]
+    embeds = []
+    for i, q in enumerate(chosen):
+        embeds.append({
+            "title": f"📖 {q['book']}｜{q['topic']}",
+            "description": q["text"],
+            "color": palette[i % len(palette)],
+            "footer": {"text": f"出處：{q['source']}"},
+        })
+
+    header = f"✨ **午休原文精選｜今日 {len(chosen)} 段好句**（{round_note}）"
+    push_discord_embeds(DISCORD_QUOTES_WEBHOOK, header, embeds)
+
+    state["recent_quotes"] = sorted(recent)
+    state["quotes_round"] = quotes_round
+    save_state(state)
+    print(f"已發送 {len(chosen)} 段原文精選（{round_note}）。")
+
+
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("book", "random"):
-        print("用法：python3 scripts/send_cards.py [book|random]")
+    if len(sys.argv) < 2 or sys.argv[1] not in ("book", "random", "quotes"):
+        print("用法：python3 scripts/send_cards.py [book|random|quotes]")
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "book":
         run_book_mode()
-    else:
+    elif mode == "random":
         run_random_mode()
+    else:
+        run_quotes_mode()
 
 
 if __name__ == "__main__":
