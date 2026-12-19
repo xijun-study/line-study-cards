@@ -1,0 +1,33 @@
+name: 🏆 週末大挑戰（每週日 20:00 雙倍分數）
+
+on:
+  schedule:
+    # 每週日台灣時間 20:00（UTC 12:00）
+    - cron: '0 12 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  send-weekend-quiz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得最新題庫與進度
+        uses: actions/checkout@v4
+
+      - name: 發送週末大挑戰 6 題到 Discord
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_QUIZ_CHANNEL_ID: ${{ secrets.DISCORD_QUIZ_CHANNEL_ID }}
+          QUIZ_WORKER_URL: ${{ secrets.QUIZ_WORKER_URL }}
+          QUIZ_ADMIN_SECRET: ${{ secrets.QUIZ_ADMIN_SECRET }}
+        run: python3 scripts/send_quiz.py weekend
+
+      - name: 儲存測驗進度
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add quiz/quiz_state.json
+          git diff --staged --quiet || git commit -m "chore: update weekend quiz progress"
+          git push

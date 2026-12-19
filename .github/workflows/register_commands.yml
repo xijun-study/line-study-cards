@@ -1,0 +1,17 @@
+name: ⚙️ 註冊 Discord 斜線指令（/rank、/me｜只需按一次）
+
+on:
+  workflow_dispatch:
+
+jobs:
+  register-slash-commands:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得腳本
+        uses: actions/checkout@v4
+
+      - name: 註冊 /rank 與 /me 指令
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_APP_ID: "1583675617772175563"
+        run: python3 scripts/send_quiz.py register-commands

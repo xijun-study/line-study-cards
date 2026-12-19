@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -273,6 +274,27 @@ def run_book_mode():
         f"{reminder}"
     )
     dispatch_all("book", header, pngs)
+
+    tw_now = datetime.now(timezone(timedelta(hours=8)))
+    sent_rel_paths = [p.relative_to(ROOT).as_posix() for p in pngs]
+    week_id = tw_now.strftime("%G-W%V")
+    state["last_book_batch"] = {
+        "date": tw_now.strftime("%Y-%m-%d"),
+        "week_id": week_id,
+        "book": current_book,
+        "batch": batch_dir.name,
+        "cards": sent_rel_paths,
+    }
+    weekly_history = state.get("weekly_book_history", {})
+    week_cards = weekly_history.get(week_id, [])
+    for rp in sent_rel_paths:
+        if rp not in week_cards:
+            week_cards.append(rp)
+    weekly_history[week_id] = week_cards
+    if len(weekly_history) > 4:
+        for old_w in sorted(weekly_history.keys())[:-4]:
+            del weekly_history[old_w]
+    state["weekly_book_history"] = weekly_history
 
     if idx + 1 >= len(batches):
         completed.add(current_book)

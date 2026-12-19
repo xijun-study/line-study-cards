@@ -1,0 +1,22 @@
+name: 👑 每週排行榜結算（每週日 22:00）
+
+on:
+  schedule:
+    # 每週日台灣時間 22:00（UTC 14:00）
+    - cron: '0 14 * * 0'
+  workflow_dispatch:
+
+jobs:
+  post-weekly-leaderboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得最新腳本
+        uses: actions/checkout@v4
+
+      - name: 公布本週冠軍與歷史總積分榜
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_QUIZ_CHANNEL_ID: ${{ secrets.DISCORD_QUIZ_CHANNEL_ID }}
+          QUIZ_WORKER_URL: ${{ secrets.QUIZ_WORKER_URL }}
+          QUIZ_ADMIN_SECRET: ${{ secrets.QUIZ_ADMIN_SECRET }}
+        run: python3 scripts/send_quiz.py summary

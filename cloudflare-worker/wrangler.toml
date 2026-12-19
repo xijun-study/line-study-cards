@@ -1,0 +1,8 @@
+name = "discord-study-quiz-worker"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# 在 Cloudflare 後台建立 KV Namespace 後，把 id 填入下方（或直接在後台綁定變數名稱 QUIZ_KV）
+[[kv_namespaces]]
+binding = "QUIZ_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
