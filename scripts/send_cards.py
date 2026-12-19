@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-LINE 自動發卡腳本（透過 GitHub Actions 定時執行）
+LINE + Discord 自動發卡腳本（透過 GitHub Actions 定時執行）
 模式：
-  python3 scripts/send_cards.py book    -> 每天早上 07:00 照順序發送同一本書的下一批（最多 4 張），剩 <= 2 批時於同則訊息內提醒（0 額外額度）
-  python3 scripts/send_cards.py random  -> 每天傍晚 17:30 隨機抽 4 張複習，保證全部卡片跑完一輪後才進入下一輪重複
+  python3 scripts/send_cards.py book    -> 每天早上 07:00 照順序發送同一本書的下一批（最多 4 張）
+  python3 scripts/send_cards.py random  -> 每天傍晚 17:30 隨機抽 4 張複習，保證全體跑完一輪再重複
+支援同時發送到 LINE 與 Discord（Discord 4 張圖會自動合併成同一則 2x2 拼貼，且可分成兩個頻道）。
 """
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,9 +23,15 @@ STATE_FILE = ROOT / "state.json"
 
 REPO_OWNER = os.environ.get("GITHUB_REPOSITORY", "xijun-study/line-study-cards")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
+
+ENABLE_LINE = os.environ.get("ENABLE_LINE", "true").strip().lower() not in ("0", "false", "no", "off")
 LINE_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
 LINE_USER_ID = os.environ.get("LINE_USER_ID", "").strip()
 SEND_MODE = os.environ.get("SEND_MODE", "broadcast").strip().lower()
+
+DISCORD_BOOK_WEBHOOK = os.environ.get("DISCORD_BOOK_WEBHOOK_URL", "").strip()
+DISCORD_RANDOM_WEBHOOK = os.environ.get("DISCORD_RANDOM_WEBHOOK_URL", "").strip()
+
 DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
 
 
@@ -95,6 +103,10 @@ def count_remaining_batches_after_today(books: list[Path], completed: set[str], 
 
 
 def push_line_messages(messages: list[dict]):
+    if not ENABLE_LINE:
+        print("LINE 發送已關閉（ENABLE_LINE=false），略過 LINE。")
+        return
+
     if SEND_MODE == "broadcast":
         api_url = "https://api.line.me/v2/bot/message/broadcast"
         body_obj = {"messages": messages}
@@ -103,12 +115,13 @@ def push_line_messages(messages: list[dict]):
         body_obj = {"to": LINE_USER_ID or "<USER_ID>", "messages": messages}
 
     if DRY_RUN:
-        print(f"=== DRY RUN ({SEND_MODE}) PAYLOAD -> {api_url} ===")
+        print(f"=== DRY RUN LINE ({SEND_MODE}) -> {api_url} ===")
         print(json.dumps(body_obj, ensure_ascii=False, indent=2))
         return
 
     if not LINE_TOKEN:
-        raise RuntimeError("缺少環境變數 LINE_CHANNEL_ACCESS_TOKEN，請檢查 GitHub Secrets 設定。")
+        print("未設定 LINE_CHANNEL_ACCESS_TOKEN，略過 LINE。")
+        return
     if SEND_MODE != "broadcast" and not LINE_USER_ID:
         raise RuntimeError("缺少環境變數 LINE_USER_ID，請檢查 GitHub Secrets 設定。")
 
@@ -130,6 +143,71 @@ def push_line_messages(messages: list[dict]):
         raise RuntimeError(f"LINE {SEND_MODE} 失敗（HTTP {e.code}）：{err_body}") from e
 
 
+def push_discord_webhook(webhook_url: str, content: str, image_paths: list[Path]):
+    if not webhook_url:
+        print("未設定對應的 Discord Webhook URL，略過 Discord。")
+        return
+
+    if DRY_RUN:
+        print(f"=== DRY RUN DISCORD -> {webhook_url[:40]}... ===")
+        print(f"content:\n{content}")
+        print(f"attachments ({len(image_paths)}): {[p.name for p in image_paths]}")
+        return
+
+    boundary = f"----AntigravityBoundary{uuid.uuid4().hex}"
+    body = bytearray()
+
+    payload_json = json.dumps({"content": content}, ensure_ascii=False).encode("utf-8")
+    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+    body.extend(b'Content-Disposition: form-data; name="payload_json"\r\n')
+    body.extend(b"Content-Type: application/json; charset=utf-8\r\n\r\n")
+    body.extend(payload_json)
+    body.extend(b"\r\n")
+
+    for i, img in enumerate(image_paths):
+        safe_filename = f"card_{i + 1:02d}.png"
+        body.extend(f"--{boundary}\r\n".encode("utf-8"))
+        body.extend(
+            f'Content-Disposition: form-data; name="files[{i}]"; filename="{safe_filename}"\r\n'.encode("utf-8")
+        )
+        body.extend(b"Content-Type: image/png\r\n\r\n")
+        body.extend(img.read_bytes())
+        body.extend(b"\r\n")
+
+    body.extend(f"--{boundary}--\r\n".encode("utf-8"))
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=bytes(body),
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "StudyCardsBot/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            print(f"Discord Webhook 發送成功！HTTP {resp.status}")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Discord Webhook 發送失敗（HTTP {e.code}）：{err_body}") from e
+
+
+def dispatch_all(mode: str, header: str, image_paths: list[Path]):
+    line_messages = [{"type": "text", "text": header}]
+    for img in image_paths:
+        url = raw_url(img)
+        line_messages.append({
+            "type": "image",
+            "originalContentUrl": url,
+            "previewImageUrl": url,
+        })
+    push_line_messages(line_messages)
+
+    webhook = DISCORD_BOOK_WEBHOOK if mode == "book" else DISCORD_RANDOM_WEBHOOK
+    push_discord_webhook(webhook, header, image_paths)
+
+
 def run_book_mode():
     state = load_state()
     books = list_books()
@@ -141,11 +219,9 @@ def run_book_mode():
     completed = set(state.get("completed_books", []))
     current_book = state.get("current_book", "")
 
-    # 若目前書籍不存在，或已經完成，挑選下一本未完成的書
     if not current_book or current_book not in book_names or current_book in completed:
         next_books = [name for name in book_names if name not in completed]
         if not next_books:
-            # 靜默暫停，不額外發訊息浪費 LINE 額度
             print("所有書籍皆已連載完畢，靜默等待新書同步（0 額度消耗）。")
             return
         current_book = next_books[0]
@@ -191,18 +267,8 @@ def run_book_mode():
         f"早安！一起吸收今天的 {len(pngs)} 張卡片吧 ✨"
         f"{reminder}"
     )
-    messages = [{"type": "text", "text": header}]
-    for img in pngs:
-        url = raw_url(img)
-        messages.append({
-            "type": "image",
-            "originalContentUrl": url,
-            "previewImageUrl": url,
-        })
+    dispatch_all("book", header, pngs)
 
-    push_line_messages(messages)
-
-    # 更新進度
     if idx + 1 >= len(batches):
         completed.add(current_book)
         state["completed_books"] = sorted(completed, key=natural_key)
@@ -245,7 +311,6 @@ def run_random_mode():
             review_round += 1
             round_note += " 🎉 本輪全部複習完畢，明天進入下一輪！"
     else:
-        # 先把本輪最後剩下的幾張全抽完，不足 4 張的部分從新一輪補齊（絕不漏掉任何一張！）
         chosen = list(unseen)
         random.shuffle(chosen)
         review_round += 1
@@ -265,16 +330,7 @@ def run_random_mode():
         book_summary.append(f"{i}. {bname}｜{cname}")
 
     header = f"🧠 晚餐複習時間｜{round_note}\n" + "\n".join(book_summary)
-    messages = [{"type": "text", "text": header}]
-    for img in chosen:
-        url = raw_url(img)
-        messages.append({
-            "type": "image",
-            "originalContentUrl": url,
-            "previewImageUrl": url,
-        })
-
-    push_line_messages(messages)
+    dispatch_all("random", header, chosen)
 
     state["recent_random"] = sorted(recent)
     state["review_round"] = review_round

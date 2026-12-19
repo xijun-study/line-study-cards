@@ -16,10 +16,12 @@ jobs:
       - name: 取得最新圖卡與進度
         uses: actions/checkout@v4
 
-      - name: 發送今日書籍批次到 LINE
+      - name: 發送今日書籍批次到 LINE 與 Discord
         env:
+          ENABLE_LINE: "true"
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          DISCORD_BOOK_WEBHOOK_URL: ${{ secrets.DISCORD_BOOK_WEBHOOK_URL }}
         run: python3 scripts/send_cards.py book
 
       - name: 儲存今日進度
