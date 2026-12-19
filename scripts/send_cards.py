@@ -416,8 +416,27 @@ def run_quotes_mode():
 
     unseen = [q for q in all_quotes if q["id"] not in recent]
 
+    def pick_balanced(pool: list[dict], k: int) -> list[dict]:
+        """黃金混搭：優先從 認知破局 / 故事比喻 / 人生哲學 各挑 1 段，剩餘隨機補齊"""
+        target_cats = ["認知破局", "故事比喻", "人生哲學"]
+        picked = []
+        picked_ids = set()
+        for cat in target_cats:
+            if len(picked) >= k:
+                break
+            cat_pool = [q for q in pool if q.get("category") == cat and q["id"] not in picked_ids]
+            if cat_pool:
+                item = random.choice(cat_pool)
+                picked.append(item)
+                picked_ids.add(item["id"])
+        rest = [q for q in pool if q["id"] not in picked_ids]
+        if len(picked) < k and rest:
+            picked.extend(random.sample(rest, min(k - len(picked), len(rest))))
+        random.shuffle(picked)
+        return picked
+
     if len(unseen) >= pick_count:
-        chosen = random.sample(unseen, pick_count)
+        chosen = pick_balanced(unseen, pick_count)
         for q in chosen:
             recent.add(q["id"])
         round_note = f"第 {quotes_round} 輪（{len(recent)}／{total_quotes} 段）"
@@ -432,19 +451,23 @@ def run_quotes_mode():
         need_more = pick_count - len(chosen)
         picked_ids = {q["id"] for q in chosen}
         fresh_pool = [q for q in all_quotes if q["id"] not in picked_ids]
-        extra = random.sample(fresh_pool, min(need_more, len(fresh_pool)))
+        extra = pick_balanced(fresh_pool, need_more)
         chosen.extend(extra)
         recent = {q["id"] for q in extra}
         round_note = f"進入第 {quotes_round} 輪（{len(recent)}／{total_quotes} 段）"
 
-    # 暖色紙張書摘色系（暖金、古銅、鼠尾草綠、琥珀）
-    palette = [0xD4A373, 0x8C6D46, 0x4A7C59, 0xC68B59]
+    cat_style = {
+        "認知破局": ("🔍 認知破局", 0xD4A373),
+        "故事比喻": ("🎭 故事比喻", 0xC68B59),
+        "人生哲學": ("🌿 人生哲學", 0x4A7C59),
+    }
     embeds = []
-    for i, q in enumerate(chosen):
+    for q in chosen:
+        badge, color = cat_style.get(q.get("category", ""), ("📖 原文精選", 0x8C6D46))
         embeds.append({
-            "title": f"📖 {q['book']}｜{q['topic']}",
+            "title": f"{badge}｜{q['book']}・{q['topic']}",
             "description": q["text"],
-            "color": palette[i % len(palette)],
+            "color": color,
             "footer": {"text": f"出處：{q['source']}"},
         })
 
