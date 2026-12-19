@@ -1,16 +1,22 @@
-name: ⚙️ 註冊 Discord 斜線指令（/rank、/me｜只需按一次）
+name: ⚙️ 同步題庫與註冊斜線指令（/rank、/me、/practice、/wrong、/duel）
 
 on:
   workflow_dispatch:
 
 jobs:
-  register-slash-commands:
+  sync-and-register:
     runs-on: ubuntu-latest
     steps:
-      - name: 取得腳本
+      - name: 取得最新腳本與題庫
         uses: actions/checkout@v4
 
-      - name: 註冊 /rank 與 /me 指令
+      - name: 同步 100 題完整題庫到 Cloudflare KV
+        env:
+          QUIZ_WORKER_URL: ${{ secrets.QUIZ_WORKER_URL }}
+          QUIZ_ADMIN_SECRET: ${{ secrets.QUIZ_ADMIN_SECRET }}
+        run: python3 scripts/send_quiz.py sync-questions
+
+      - name: 註冊 5 個 Discord 斜線指令
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_APP_ID: "1583675617772175563"

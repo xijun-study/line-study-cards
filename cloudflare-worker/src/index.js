@@ -1,11 +1,17 @@
 /**
- * Discord 讀書卡片小測驗＋遊戲化排行榜 Cloudflare Worker（交卷制：全部答完一次公布成績與逐題解析）
+ * Discord 讀書卡片小測驗＋遊戲化排行榜 Cloudflare Worker v2.0
  *
- * 綁定需求（在 Cloudflare Workers 設定中綁定）：
+ * 功能：
+ *   - 每日測驗 & 週末大挑戰（交卷制：全部答完一次公布完整成績單與逐題解析）
+ *   - /rank  : 本週排行榜 & 歷史總積分榜 Top 10（附徽章數與連勝）
+ *   - /me    : 個人戰績、連勝、錯題數、決鬥勝敗、已解鎖成就徽章（私密）
+ *   - /practice [book] : 隨時單人刷題 3 題（私密原地翻頁，不影響週榜）
+ *   - /wrong           : 個人錯題本重考（連續答對 2 次移出錯題本，私密原地翻頁）
+ *   - /duel @user [book] : 雙人 PK 決鬥（公開戰帖＋雙方私密作答同 3 題，同分比速度）
+ *
+ * 綁定需求：
  *   KV Namespace: QUIZ_KV
- *   Secrets / Env Vars:
- *     - DISCORD_PUBLIC_KEY : Discord Application 的 Public Key（一般資訊頁）
- *     - ADMIN_SECRET       : 自訂一串長亂數密碼（與 GitHub Secrets 的 QUIZ_ADMIN_SECRET 一致）
+ *   Secrets: DISCORD_PUBLIC_KEY, ADMIN_SECRET
  */
 
 const INTERACTION_TYPE = {
@@ -17,9 +23,21 @@ const INTERACTION_TYPE = {
 const RESPONSE_TYPE = {
   PONG: 1,
   CHANNEL_MESSAGE_WITH_SOURCE: 4,
+  UPDATE_MESSAGE: 7,
 };
 
 const EPHEMERAL_FLAG = 64;
+
+const BADGES = {
+  first_quiz: { icon: "🌱", name: "初試啼聲", desc: "完成第 1 次正式測驗" },
+  perfect_round: { icon: "🎯", name: "滿分狙擊手", desc: "單次正式測驗全對通關" },
+  streak_3: { icon: "⚡", name: "三日起步", desc: "連續答題達 3 天" },
+  streak_7: { icon: "🔥", name: "七日不滅", desc: "連續答題達 7 天" },
+  practice_5: { icon: "📚", name: "勤學刷題王", desc: "累計完成 5 次單人刷題" },
+  wrong_clear_3: { icon: "📕", name: "錯題終結者", desc: "讓 3 題錯題連續答對 2 次畢業" },
+  duel_win_1: { icon: "⚔️", name: "決鬥勝者", desc: "在雙人 PK 決鬥拿下首勝" },
+  scholar_50: { icon: "👑", name: "百題學者", desc: "正式答題滿 50 題且正確率 ≥ 80%" },
+};
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -41,7 +59,6 @@ async function verifyDiscordSignature(request, rawBody, publicKeyHex) {
   const signature = request.headers.get("X-Signature-Ed25519");
   const timestamp = request.headers.get("X-Signature-Timestamp");
   if (!signature || !timestamp || !publicKeyHex) return false;
-
   try {
     const key = await crypto.subtle.importKey(
       "raw",
@@ -51,29 +68,22 @@ async function verifyDiscordSignature(request, rawBody, publicKeyHex) {
       ["verify"]
     );
     const message = new TextEncoder().encode(timestamp + rawBody);
-    return await crypto.subtle.verify(
-      "Ed25519",
-      key,
-      hexToUint8Array(signature),
-      message
-    );
+    return await crypto.subtle.verify("Ed25519", key, hexToUint8Array(signature), message);
   } catch {
     return false;
   }
 }
 
-/** 取得台灣時間（UTC+8）目前的 ISO 週別（例如 2026-W51） */
 function getCurrentTaiwanWeekId(now = new Date()) {
   const twMs = now.getTime() + 8 * 60 * 60 * 1000;
   const d = new Date(twMs);
   const utcDay = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - utcDay);
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
 }
 
-/** 計算兩個 YYYY-MM-DD 日期相差天數（b - a） */
 function diffDays(dateStrA, dateStrB) {
   if (!dateStrA || !dateStrB) return 999;
   const a = Date.parse(`${dateStrA}T00:00:00Z`);
@@ -82,7 +92,6 @@ function diffDays(dateStrA, dateStrB) {
   return Math.round((b - a) / 86400000);
 }
 
-/** 連勝天數額外加分：第 3 天起 +5、第 7 天起 +10（上限 +10） */
 function calcStreakBonus(streak) {
   if (streak >= 7) return 10;
   if (streak >= 3) return 5;
@@ -99,6 +108,12 @@ function getUserId(interaction) {
   return interaction.member?.user?.id || interaction.user?.id || "";
 }
 
+function getOptionValue(interaction, name) {
+  const opts = interaction.data?.options || [];
+  const found = opts.find((o) => o.name === name);
+  return found ? found.value : null;
+}
+
 async function getKVJson(kv, key, fallback = null) {
   const raw = await kv.get(key);
   if (!raw) return fallback;
@@ -107,6 +122,102 @@ async function getKVJson(kv, key, fallback = null) {
   } catch {
     return fallback;
   }
+}
+
+function ensureProfile(existing, displayName) {
+  const p = existing || {
+    name: displayName,
+    total_score: 0,
+    total_answered: 0,
+    total_correct: 0,
+    streak: 0,
+    max_streak: 0,
+    last_quiz_date: "",
+    weekly: {},
+  };
+  p.name = displayName || p.name || "匿名讀者";
+  if (!p.weekly) p.weekly = {};
+  if (!Array.isArray(p.badges)) p.badges = [];
+  if (!p.wrong_bank || typeof p.wrong_bank !== "object") p.wrong_bank = {};
+  if (typeof p.practice_sessions !== "number") p.practice_sessions = 0;
+  if (typeof p.wrong_graduated !== "number") p.wrong_graduated = 0;
+  if (!p.duel) p.duel = { wins: 0, losses: 0, draws: 0 };
+  if (typeof p.official_rounds !== "number") p.official_rounds = 0;
+  return p;
+}
+
+/** 檢查並頒發新成就徽章，回傳本次新解鎖的 badge key 陣列 */
+function evaluateBadges(profile, context = {}) {
+  const unlocked = new Set(profile.badges || []);
+  const newlyUnlocked = [];
+  const grant = (key) => {
+    if (!unlocked.has(key) && BADGES[key]) {
+      unlocked.add(key);
+      newlyUnlocked.push(key);
+    }
+  };
+
+  if (profile.official_rounds >= 1 || profile.total_answered > 0) grant("first_quiz");
+  if (context.perfectOfficial) grant("perfect_round");
+  if ((profile.max_streak || 0) >= 3 || (profile.streak || 0) >= 3) grant("streak_3");
+  if ((profile.max_streak || 0) >= 7 || (profile.streak || 0) >= 7) grant("streak_7");
+  if ((profile.practice_sessions || 0) >= 5) grant("practice_5");
+  if ((profile.wrong_graduated || 0) >= 3) grant("wrong_clear_3");
+  if ((profile.duel?.wins || 0) >= 1) grant("duel_win_1");
+  if (
+    (profile.total_answered || 0) >= 50 &&
+    profile.total_correct / profile.total_answered >= 0.8
+  ) {
+    grant("scholar_50");
+  }
+
+  profile.badges = Array.from(unlocked);
+  return newlyUnlocked;
+}
+
+function formatNewBadgesLine(newBadgeKeys) {
+  if (!newBadgeKeys || !newBadgeKeys.length) return null;
+  const names = newBadgeKeys.map((k) => `${BADGES[k].icon}【${BADGES[k].name}】`).join("、");
+  return `🏅 **解鎖新成就徽章**：${names}！`;
+}
+
+function recordWrongBank(profile, qId, isCorrect, isWrongReviewMode = false) {
+  if (!qId) return { graduated: false };
+  if (!isCorrect) {
+    const prev = profile.wrong_bank[qId] || { streak: 0, wrong_count: 0 };
+    profile.wrong_bank[qId] = {
+      streak: 0,
+      wrong_count: (prev.wrong_count || 0) + 1,
+      updated_at: Date.now(),
+    };
+    return { graduated: false };
+  }
+  // 答對：若該題原本就在錯題本裡，在 /wrong 模式下累計連對次數（連續答對 2 次畢業移出！）
+  if (isWrongReviewMode && profile.wrong_bank[qId]) {
+    const entry = profile.wrong_bank[qId];
+    entry.streak = (entry.streak || 0) + 1;
+    entry.updated_at = Date.now();
+    if (entry.streak >= 2) {
+      delete profile.wrong_bank[qId];
+      profile.wrong_graduated = (profile.wrong_graduated || 0) + 1;
+      return { graduated: true };
+    }
+    profile.wrong_bank[qId] = entry;
+  }
+  return { graduated: false };
+}
+
+function pickRandomItems(arr, count) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.min(count, copy.length));
+}
+
+function shortId() {
+  return Math.random().toString(36).slice(2, 10);
 }
 
 function sortLeaderboardEntries(mapObj) {
@@ -130,13 +241,13 @@ function formatRankLines(entries, limit = 10) {
       const prefix = medals[idx] || `\`${idx + 1}.\``;
       const rate = item.answered ? Math.round((item.correct / item.answered) * 100) : 0;
       const streakText = item.streak ? `｜🔥${item.streak}天` : "";
-      return `${prefix} **${item.name}** — **${item.score} 分**（正確率 ${rate}%${streakText}）`;
+      const badgeText = item.badge_count ? `｜🏅${item.badge_count}` : "";
+      return `${prefix} **${item.name}** — **${item.score} 分**（正確率 ${rate}%${streakText}${badgeText}）`;
     })
     .join("\n");
 }
 
-/** 組合「全部答完交卷」的完整成績單與逐題解析 Embed（僅自己可見） */
-function buildScorecardEmbed(round, prog, profile, weekId, isReplay = false) {
+function buildScorecardEmbed(round, prog, profile, weekId, isReplay = false, newBadges = []) {
   const totalQ = round.questions.length;
   const correctCount = prog.correctCount || 0;
   const basePoints = prog.basePoints || 0;
@@ -155,10 +266,20 @@ function buildScorecardEmbed(round, prog, profile, weekId, isReplay = false) {
     `答對 **${correctCount}／${totalQ} 題**｜答題得分 **+${basePoints} 分**${round.is_weekend ? "（週末雙倍！）" : ""}`,
   ];
   if (streakBonus > 0) {
-    summaryLines.push(`🔥 **連續答題第 ${streak} 天！額外獎勵 +${streakBonus} 分**（本次共獲得 **+${totalEarned} 分**）`);
+    summaryLines.push(
+      `🔥 **連續答題第 ${streak} 天！額外獎勵 +${streakBonus} 分**（本次共獲得 **+${totalEarned} 分**）`
+    );
   }
+  const badgeLine = formatNewBadgesLine(newBadges);
+  if (badgeLine) summaryLines.push(badgeLine);
   if (profile) {
-    summaryLines.push(`📊 本週積分：**${wStats.score} 分**｜歷史總分：**${totalScore} 分**｜🔥 連勝：**${streak} 天**`);
+    summaryLines.push(
+      `📊 本週積分：**${wStats.score} 分**｜歷史總分：**${totalScore} 分**｜🔥 連勝：**${streak} 天**`
+    );
+  }
+  const wrongCount = Object.keys(profile?.wrong_bank || {}).length;
+  if (correctCount < totalQ) {
+    summaryLines.push(`📕 答錯的題目已自動收入錯題本（目前共 ${wrongCount} 題），隨時可打 \`/wrong\` 重考！`);
   }
 
   const fields = round.questions.map((q) => {
@@ -182,21 +303,12 @@ function buildScorecardEmbed(round, prog, profile, weekId, isReplay = false) {
     description: summaryLines.join("\n"),
     color,
     fields,
-    footer: { text: "回覆僅自己可見｜輸入 /rank 看排行榜、/me 看個人詳細戰績" },
+    footer: { text: "回覆僅自己可見｜/rank 排行榜｜/me 戰績徽章｜/wrong 錯題重考" },
   };
 }
 
-async function handleQuizButton(interaction, env) {
-  const customId = interaction.data?.custom_id || "";
-  const parts = customId.split(":");
-  // 格式：quiz:<round_id>:<q_index>:<choice>
-  if (parts.length !== 4 || parts[0] !== "quiz") {
-    return jsonResponse({
-      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
-      data: { content: "⚠️ 無法辨識這個按鈕，請稍後再試。", flags: EPHEMERAL_FLAG },
-    });
-  }
-
+/** 處理正式每日／週末測驗的 A/B/C/D 按鈕 */
+async function handleOfficialQuizButton(interaction, env, parts) {
   const [, roundId, qIndexStr, choice] = parts;
   const qIndex = Number(qIndexStr);
   const userId = getUserId(interaction);
@@ -206,10 +318,7 @@ async function handleQuizButton(interaction, env) {
   if (!round || !Array.isArray(round.questions)) {
     return jsonResponse({
       type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
-      data: {
-        content: "⏰ 這份測驗已過期封存囉！歡迎挑戰最新的每日測驗。",
-        flags: EPHEMERAL_FLAG,
-      },
+      data: { content: "⏰ 這份測驗已過期封存囉！歡迎挑戰最新的每日測驗。", flags: EPHEMERAL_FLAG },
     });
   }
 
@@ -230,7 +339,6 @@ async function handleQuizButton(interaction, env) {
 
   const weekId = round.week_id || getCurrentTaiwanWeekId();
 
-  // 已經交卷過 → 直接重播完整成績單與每題解析
   if (existingProg?.submitted) {
     return jsonResponse({
       type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
@@ -243,8 +351,6 @@ async function handleQuizButton(interaction, env) {
 
   const nowMs = Date.now();
   const isExpired = round.expires_at && nowMs > round.expires_at;
-
-  // 超過作答截止時間 → 不計分，但直接顯示該題對錯與解析方便複習
   if (isExpired) {
     const ok = choice === targetQ.answer;
     const title = ok ? `✅ 第 ${qIndex} 題你選對了！` : `❌ 第 ${qIndex} 題差一點！（你選了 **${choice}**）`;
@@ -266,7 +372,6 @@ async function handleQuizButton(interaction, env) {
   const prog = existingProg || { answers: {}, submitted: false };
   const totalQ = round.questions.length;
 
-  // 這一題已經鎖定過（尚未全部答完）
   if (prog.answers[qIndexStr]) {
     const answeredCount = Object.keys(prog.answers).length;
     const missingNums = round.questions
@@ -283,15 +388,11 @@ async function handleQuizButton(interaction, env) {
     });
   }
 
-  // 記錄本題作答
   prog.answers[qIndexStr] = choice;
   const answeredCount = Object.keys(prog.answers).length;
 
-  // 還沒答完所有題目 → 先鎖定並提示進度，不提前洩漏答案
   if (answeredCount < totalQ) {
-    await env.QUIZ_KV.put(progKey, JSON.stringify(prog), {
-      expirationTtl: 60 * 60 * 24 * 30,
-    });
+    await env.QUIZ_KV.put(progKey, JSON.stringify(prog), { expirationTtl: 60 * 60 * 24 * 30 });
     const missingNums = round.questions
       .map((q) => q.q_index)
       .filter((idx) => !prog.answers[String(idx)])
@@ -306,28 +407,17 @@ async function handleQuizButton(interaction, env) {
     });
   }
 
-  // 全部答完 → 正式交卷！計算本輪分數、連勝加分、更新週榜與總榜
+  // 全部答完 → 交卷計分＋寫入錯題本＋頒發徽章
+  const profile = ensureProfile(existingProfile, displayName);
   let correctCount = 0;
   for (const q of round.questions) {
-    if (prog.answers[String(q.q_index)] === q.answer) {
-      correctCount += 1;
-    }
+    const ok = prog.answers[String(q.q_index)] === q.answer;
+    if (ok) correctCount += 1;
+    recordWrongBank(profile, q.id, ok, false);
   }
 
   const ptsPerQ = round.points_per_question || (round.is_weekend ? 20 : 10);
   const basePoints = correctCount * ptsPerQ;
-
-  const profile = existingProfile || {
-    name: displayName,
-    total_score: 0,
-    total_answered: 0,
-    total_correct: 0,
-    streak: 0,
-    max_streak: 0,
-    last_quiz_date: "",
-    weekly: {},
-  };
-  profile.name = displayName;
 
   const quizDate = round.quiz_date || "";
   let streakBonus = 0;
@@ -346,12 +436,11 @@ async function handleQuizButton(interaction, env) {
   }
 
   const totalEarned = basePoints + streakBonus;
-
   profile.total_score = (profile.total_score || 0) + totalEarned;
   profile.total_answered = (profile.total_answered || 0) + totalQ;
   profile.total_correct = (profile.total_correct || 0) + correctCount;
+  profile.official_rounds = (profile.official_rounds || 0) + 1;
 
-  if (!profile.weekly) profile.weekly = {};
   const wStats = profile.weekly[weekId] || { score: 0, answered: 0, correct: 0 };
   wStats.score += totalEarned;
   wStats.answered += totalQ;
@@ -364,6 +453,8 @@ async function handleQuizButton(interaction, env) {
       delete profile.weekly[oldKey];
     }
   }
+
+  const newBadges = evaluateBadges(profile, { perfectOfficial: correctCount === totalQ });
 
   prog.submitted = true;
   prog.correctCount = correctCount;
@@ -383,6 +474,7 @@ async function handleQuizButton(interaction, env) {
     answered: profile.total_answered,
     correct: profile.total_correct,
     streak: profile.streak,
+    badge_count: profile.badges.length,
   };
   weekLb[userId] = {
     name: displayName,
@@ -390,25 +482,601 @@ async function handleQuizButton(interaction, env) {
     answered: wStats.answered,
     correct: wStats.correct,
     streak: profile.streak,
+    badge_count: profile.badges.length,
   };
 
   await Promise.all([
-    env.QUIZ_KV.put(progKey, JSON.stringify(prog), {
-      expirationTtl: 60 * 60 * 24 * 30,
-    }),
+    env.QUIZ_KV.put(progKey, JSON.stringify(prog), { expirationTtl: 60 * 60 * 24 * 30 }),
     env.QUIZ_KV.put(userKey, JSON.stringify(profile)),
     env.QUIZ_KV.put("lb:total", JSON.stringify(totalLb)),
-    env.QUIZ_KV.put(`lb:week:${weekId}`, JSON.stringify(weekLb), {
-      expirationTtl: 60 * 60 * 24 * 60,
-    }),
+    env.QUIZ_KV.put(`lb:week:${weekId}`, JSON.stringify(weekLb), { expirationTtl: 60 * 60 * 24 * 60 }),
   ]);
 
   return jsonResponse({
     type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
     data: {
       flags: EPHEMERAL_FLAG,
-      embeds: [buildScorecardEmbed(round, prog, profile, weekId, false)],
+      embeds: [buildScorecardEmbed(round, prog, profile, weekId, false, newBadges)],
     },
+  });
+}
+
+/** 組合「單人刷題 / 錯題重考 / 雙人PK私密作答」的題目畫面（原地翻頁） */
+function buildPrivateQuestionView(session, stepIdx, prefix, sessionId) {
+  const q = session.questions[stepIdx];
+  const total = session.questions.length;
+  const modeLabel =
+    session.mode === "wrong"
+      ? "📕 錯題本重考"
+      : session.mode === "duel"
+      ? "⚔️ 雙人 PK 決鬥"
+      : "⚡ 單人刷題練習";
+  const color = session.mode === "wrong" ? 0xef4444 : session.mode === "duel" ? 0xf59e0b : 0x3b82f6;
+
+  const optionsText = ["A", "B", "C", "D"]
+    .map((k) => `**${k}.** ${q.options[k]}`)
+    .join("\n");
+
+  return {
+    embeds: [
+      {
+        title: `${modeLabel}｜第 ${stepIdx + 1}／${total} 題`,
+        description: `${q.question}\n\n${optionsText}`,
+        color,
+        footer: {
+          text: `📚 ${q.book}｜${q.type || "實戰題"}｜全部答完即顯示完整成績單與逐題解析（僅自己可見）`,
+        },
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: ["A", "B", "C", "D"].map((k) => ({
+          type: 2,
+          style: 1,
+          label: k,
+          custom_id: `${prefix}:${sessionId}:${stepIdx}:${k}`,
+        })),
+      },
+    ],
+  };
+}
+
+async function handlePracticeCommand(interaction, env) {
+  const userId = getUserId(interaction);
+  const bookFilter = getOptionValue(interaction, "book");
+  const bank = await getKVJson(env.QUIZ_KV, "question_bank");
+  if (!bank || !Array.isArray(bank) || bank.length === 0) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "⚠️ 雲端題庫尚未同步！請管理員到 GitHub Actions 執行一次「⚙️ 同步題庫與註冊斜線指令」。",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  let pool = bookFilter ? bank.filter((q) => q.book === bookFilter) : bank;
+  if (!pool.length) pool = bank;
+
+  const chosen = pickRandomItems(pool, 3);
+  const sessId = `p_${shortId()}`;
+  const session = {
+    mode: "practice",
+    userId,
+    bookFilter: bookFilter || "全部書籍",
+    questions: chosen,
+    answers: [],
+    startedAt: Date.now(),
+  };
+
+  await env.QUIZ_KV.put(`priv:${sessId}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 2 });
+  const view = buildPrivateQuestionView(session, 0, "priv", sessId);
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: { ...view, flags: EPHEMERAL_FLAG },
+  });
+}
+
+async function handleWrongCommand(interaction, env) {
+  const userId = getUserId(interaction);
+  const displayName = getDisplayName(interaction);
+  const [bank, existingProfile] = await Promise.all([
+    getKVJson(env.QUIZ_KV, "question_bank"),
+    getKVJson(env.QUIZ_KV, `user:${userId}`),
+  ]);
+
+  if (!bank || !Array.isArray(bank) || bank.length === 0) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "⚠️ 雲端題庫尚未同步！請管理員到 GitHub Actions 執行一次「⚙️ 同步題庫與註冊斜線指令」。",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  const profile = ensureProfile(existingProfile, displayName);
+  const wrongIds = Object.keys(profile.wrong_bank || {});
+  if (!wrongIds.length) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "🎉 太強了！你的錯題本目前是 **空的（0 題）**，沒有需要補救的弱點！想練手感的話可以試試 `/practice` 單人刷題喔 🦉",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  const qById = new Map(bank.map((q) => [q.id, q]));
+  const wrongQuestions = wrongIds.map((id) => qById.get(id)).filter(Boolean);
+  if (!wrongQuestions.length) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "🎉 你的錯題本目前沒有可重考的題目！", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  const chosen = pickRandomItems(wrongQuestions, 3);
+  const sessId = `w_${shortId()}`;
+  const session = {
+    mode: "wrong",
+    userId,
+    questions: chosen,
+    answers: [],
+    startedAt: Date.now(),
+  };
+
+  await env.QUIZ_KV.put(`priv:${sessId}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 2 });
+  const view = buildPrivateQuestionView(session, 0, "priv", sessId);
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: { ...view, flags: EPHEMERAL_FLAG },
+  });
+}
+
+/** 處理 /practice 與 /wrong 的原地翻頁按鈕 */
+async function handlePrivateQuizButton(interaction, env, parts) {
+  const [, sessId, stepStr, choice] = parts;
+  const stepIdx = Number(stepStr);
+  const userId = getUserId(interaction);
+  const displayName = getDisplayName(interaction);
+
+  const session = await getKVJson(env.QUIZ_KV, `priv:${sessId}`);
+  if (!session) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.UPDATE_MESSAGE,
+      data: { content: "⏰ 這次練習已逾時，請重新輸入 `/practice` 或 `/wrong` 開始新一輪！", embeds: [], components: [] },
+    });
+  }
+
+  if (session.userId !== userId) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "這不是你的練習視窗喔！", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  session.answers[stepIdx] = choice;
+  const nextStep = stepIdx + 1;
+
+  if (nextStep < session.questions.length) {
+    await env.QUIZ_KV.put(`priv:${sessId}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 2 });
+    const view = buildPrivateQuestionView(session, nextStep, "priv", sessId);
+    return jsonResponse({ type: RESPONSE_TYPE.UPDATE_MESSAGE, data: view });
+  }
+
+  // 全部答完 → 結算練習／錯題重考
+  const userKey = `user:${userId}`;
+  const existingProfile = await getKVJson(env.QUIZ_KV, userKey);
+  const profile = ensureProfile(existingProfile, displayName);
+
+  const isWrongMode = session.mode === "wrong";
+  let correctCount = 0;
+  let graduatedCount = 0;
+
+  const fields = session.questions.map((q, idx) => {
+    const chosen = session.answers[idx] || "-";
+    const ok = chosen === q.answer;
+    if (ok) correctCount += 1;
+    const res = recordWrongBank(profile, q.id, ok, isWrongMode);
+    if (res.graduated) graduatedCount += 1;
+
+    let extraTag = "";
+    if (isWrongMode) {
+      if (res.graduated) extraTag = " 🎓 已連對 2 次畢業移出錯題本！";
+      else if (ok) extraTag = "（連對 1/2 次，再對 1 次就畢業！）";
+      else extraTag = "（連對歸零，留在錯題本）";
+    }
+
+    return {
+      name: `第 ${idx + 1} 題 ${ok ? "✅" : "❌"} 你選 ${chosen}（正解：${q.answer}）${extraTag}`,
+      value: `💡 **解析**：${q.explanation}\n📖 *來源：${q.book}〈${q.card_title}〉*`.slice(0, 1020),
+      inline: false,
+    };
+  });
+
+  if (session.mode === "practice") {
+    profile.practice_sessions = (profile.practice_sessions || 0) + 1;
+  }
+
+  const newBadges = evaluateBadges(profile);
+  const weekId = getCurrentTaiwanWeekId();
+
+  // 若有新徽章，順手更新排行榜上的徽章數
+  const puts = [
+    env.QUIZ_KV.put(userKey, JSON.stringify(profile)),
+    env.QUIZ_KV.delete(`priv:${sessId}`),
+  ];
+  if (newBadges.length) {
+    const [totalLb, weekLb] = await Promise.all([
+      getKVJson(env.QUIZ_KV, "lb:total", {}),
+      getKVJson(env.QUIZ_KV, `lb:week:${weekId}`, {}),
+    ]);
+    if (totalLb[userId]) {
+      totalLb[userId].badge_count = profile.badges.length;
+      puts.push(env.QUIZ_KV.put("lb:total", JSON.stringify(totalLb)));
+    }
+    if (weekLb[userId]) {
+      weekLb[userId].badge_count = profile.badges.length;
+      puts.push(env.QUIZ_KV.put(`lb:week:${weekId}`, JSON.stringify(weekLb), { expirationTtl: 60 * 60 * 24 * 60 }));
+    }
+  }
+  await Promise.all(puts);
+
+  const remainWrong = Object.keys(profile.wrong_bank || {}).length;
+  const descLines = [
+    `答對 **${correctCount}／${session.questions.length} 題** *(純練功不計週榜分，累積次數解鎖成就徽章)*`,
+  ];
+  if (isWrongMode) {
+    descLines.push(`🎓 本次畢業移出 **${graduatedCount} 題**｜目前錯題本剩餘 **${remainWrong} 題**`);
+  } else {
+    descLines.push(`📚 累計刷題完成：**${profile.practice_sessions} 次**｜錯題本目前：**${remainWrong} 題**`);
+  }
+  const badgeLine = formatNewBadgesLine(newBadges);
+  if (badgeLine) descLines.push(badgeLine);
+
+  const title = isWrongMode
+    ? `📕 錯題本重考完成！`
+    : `⚡ 單人刷題完成（${session.bookFilter}）！`;
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.UPDATE_MESSAGE,
+    data: {
+      embeds: [
+        {
+          title,
+          description: descLines.join("\n"),
+          color: correctCount === session.questions.length ? 0x10b981 : 0x3b82f6,
+          fields,
+          footer: { text: "想再練一輪隨時輸入 /practice 或 /wrong｜/me 看成就徽章" },
+        },
+      ],
+      components: [],
+    },
+  });
+}
+
+/** 組合雙人 PK 公開戰帖卡片 */
+function buildDuelPublicCard(duel) {
+  const cDone = Boolean(duel.results?.[duel.challenger.id]);
+  const oDone = Boolean(duel.results?.[duel.opponent.id]);
+
+  if (duel.settled && cDone && oDone) {
+    const rC = duel.results[duel.challenger.id];
+    const rO = duel.results[duel.opponent.id];
+    const secC = (rC.durationMs / 1000).toFixed(1);
+    const secO = (rO.durationMs / 1000).toFixed(1);
+
+    let winnerBanner = "🤝 **平手！兩人實力不相上下！**";
+    if (duel.winnerId === duel.challenger.id) {
+      winnerBanner = `🏆 **${duel.challenger.name} 獲勝！**`;
+    } else if (duel.winnerId === duel.opponent.id) {
+      winnerBanner = `🏆 **${duel.opponent.name} 獲勝！**`;
+    }
+
+    return {
+      embeds: [
+        {
+          title: `⚔️ 讀書 PK 決鬥結果揭曉！（${duel.bookLabel}）`,
+          description: [
+            winnerBanner,
+            "",
+            `• **${duel.challenger.name}**：答對 **${rC.correct}／${duel.questions.length} 題**（耗時 ${secC} 秒）`,
+            `• **${duel.opponent.name}**：答對 **${rO.correct}／${duel.questions.length} 題**（耗時 ${secO} 秒）`,
+          ].join("\n"),
+          color: 0x10b981,
+          footer: { text: "決鬥勝敗已寫入 /me 戰績與成就徽章｜想再戰一局請輸入 /duel" },
+        },
+      ],
+      components: [],
+    };
+  }
+
+  const statusC = cDone ? "✅ 已交卷" : "⏳ 尚未作答";
+  const statusO = oDone ? "✅ 已交卷" : "⏳ 尚未作答";
+  const bothDone = cDone && oDone;
+
+  return {
+    embeds: [
+      {
+        title: `⚔️ 讀書 PK 決鬥戰帖！（${duel.bookLabel}｜共 3 題）`,
+        description: [
+          `<@${duel.challenger.id}> 向 <@${duel.opponent.id}> 發起讀書小測驗 PK 挑戰！`,
+          `兩人將考**完全相同的 3 題**（私密作答防偷看，同分由耗時較短者勝）⚡`,
+          "",
+          `• **${duel.challenger.name}**：${statusC}`,
+          `• **${duel.opponent.name}**：${statusO}`,
+        ].join("\n"),
+        color: 0xf59e0b,
+        footer: {
+          text: bothDone
+            ? "雙方都已完賽！快點下方「揭曉勝負」公布結果！"
+            : "雙方請點下方「開始作答」進入私密考場，兩人都交卷後按「揭曉勝負」",
+        },
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 1,
+            label: "⚔️ 開始作答（僅雙方可點）",
+            custom_id: `duelstart:${duel.id}`,
+          },
+          {
+            type: 2,
+            style: 3,
+            label: bothDone ? "🏆 揭曉勝負！" : "🔄 更新戰況",
+            custom_id: `duelcheck:${duel.id}`,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function handleDuelCommand(interaction, env) {
+  const challengerId = getUserId(interaction);
+  const challengerName = getDisplayName(interaction);
+  const opponentId = getOptionValue(interaction, "opponent");
+  const bookFilter = getOptionValue(interaction, "book");
+
+  if (!opponentId || opponentId === challengerId) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "⚠️ 不能跟自己決鬥喔！請選擇一位群組朋友來 PK ⚔️", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  const resolvedUser = interaction.data?.resolved?.users?.[opponentId];
+  const resolvedMember = interaction.data?.resolved?.members?.[opponentId];
+  if (resolvedUser?.bot) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "🦉 貓頭鷹是裁判不能下場打啦！請選一位真實朋友來 PK ⚔️", flags: EPHEMERAL_FLAG },
+    });
+  }
+  const opponentName =
+    resolvedMember?.nick || resolvedUser?.global_name || resolvedUser?.username || "挑戰對象";
+
+  const bank = await getKVJson(env.QUIZ_KV, "question_bank");
+  if (!bank || !Array.isArray(bank) || bank.length === 0) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "⚠️ 雲端題庫尚未同步！請管理員到 GitHub Actions 執行一次「⚙️ 同步題庫與註冊斜線指令」。",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  let pool = bookFilter ? bank.filter((q) => q.book === bookFilter) : bank;
+  if (!pool.length) pool = bank;
+
+  const duelId = `d_${shortId()}`;
+  const duel = {
+    id: duelId,
+    bookLabel: bookFilter || "全書隨機",
+    challenger: { id: challengerId, name: challengerName },
+    opponent: { id: opponentId, name: opponentName },
+    questions: pickRandomItems(pool, 3),
+    results: {},
+    settled: false,
+    winnerId: null,
+    createdAt: Date.now(),
+  };
+
+  await env.QUIZ_KV.put(`duel:${duelId}`, JSON.stringify(duel), { expirationTtl: 60 * 60 * 24 });
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: buildDuelPublicCard(duel),
+  });
+}
+
+async function handleDuelStartButton(interaction, env, duelId) {
+  const userId = getUserId(interaction);
+  const duel = await getKVJson(env.QUIZ_KV, `duel:${duelId}`);
+  if (!duel) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "⏰ 這場決鬥戰帖已經過期囉！歡迎輸入 `/duel` 重新開局。", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  if (userId !== duel.challenger.id && userId !== duel.opponent.id) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "👀 你是這場決鬥的觀眾，只有對戰雙方能點「開始作答」喔！", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  if (duel.results?.[userId]) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "✅ 你已經完成這場決鬥的作答囉！點公開戰帖上的「🔄 更新戰況／🏆 揭曉勝負」即可查看結果。",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  const sessId = `${duelId}_${userId}`;
+  const session = {
+    mode: "duel",
+    duelId,
+    userId,
+    questions: duel.questions,
+    answers: [],
+    startedAt: Date.now(),
+  };
+
+  await env.QUIZ_KV.put(`duelsess:${sessId}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 2 });
+  const view = buildPrivateQuestionView(session, 0, "duelans", sessId);
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: { ...view, flags: EPHEMERAL_FLAG },
+  });
+}
+
+async function handleDuelAnswerButton(interaction, env, parts) {
+  const [, sessId, stepStr, choice] = parts;
+  const stepIdx = Number(stepStr);
+  const userId = getUserId(interaction);
+  const displayName = getDisplayName(interaction);
+
+  const session = await getKVJson(env.QUIZ_KV, `duelsess:${sessId}`);
+  if (!session) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.UPDATE_MESSAGE,
+      data: { content: "⏰ 決鬥作答視窗已過期，請回到戰帖重按「開始作答」。", embeds: [], components: [] },
+    });
+  }
+
+  session.answers[stepIdx] = choice;
+  const nextStep = stepIdx + 1;
+
+  if (nextStep < session.questions.length) {
+    await env.QUIZ_KV.put(`duelsess:${sessId}`, JSON.stringify(session), { expirationTtl: 60 * 60 * 2 });
+    const view = buildPrivateQuestionView(session, nextStep, "duelans", sessId);
+    return jsonResponse({ type: RESPONSE_TYPE.UPDATE_MESSAGE, data: view });
+  }
+
+  // 完成 3 題 → 寫入決鬥結果並結算錯題本
+  const durationMs = Math.max(1000, Date.now() - (session.startedAt || Date.now()));
+  const [duel, existingProfile] = await Promise.all([
+    getKVJson(env.QUIZ_KV, `duel:${session.duelId}`),
+    getKVJson(env.QUIZ_KV, `user:${userId}`),
+  ]);
+
+  const profile = ensureProfile(existingProfile, displayName);
+  let correctCount = 0;
+  const fields = session.questions.map((q, idx) => {
+    const chosen = session.answers[idx] || "-";
+    const ok = chosen === q.answer;
+    if (ok) correctCount += 1;
+    recordWrongBank(profile, q.id, ok, false);
+    return {
+      name: `第 ${idx + 1} 題 ${ok ? "✅" : "❌"} 你選 ${chosen}（正解：${q.answer}）`,
+      value: `💡 **解析**：${q.explanation}\n📖 *來源：${q.book}〈${q.card_title}〉*`.slice(0, 1020),
+      inline: false,
+    };
+  });
+
+  let footerNote = "回到頻道點公開戰帖上的「🔄 更新戰況／🏆 揭曉勝負」查看最終結果！";
+  if (duel) {
+    if (!duel.results) duel.results = {};
+    duel.results[userId] = { correct: correctCount, durationMs, finishedAt: Date.now() };
+    await env.QUIZ_KV.put(`duel:${duel.id}`, JSON.stringify(duel), { expirationTtl: 60 * 60 * 24 });
+    const otherId = userId === duel.challenger.id ? duel.opponent.id : duel.challenger.id;
+    if (duel.results[otherId]) {
+      footerNote = "🎉 雙方都已完賽！快回頻道點戰帖上的「🏆 揭曉勝負」公布最終結果！";
+    }
+  }
+
+  await Promise.all([
+    env.QUIZ_KV.put(`user:${userId}`, JSON.stringify(profile)),
+    env.QUIZ_KV.delete(`duelsess:${sessId}`),
+  ]);
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.UPDATE_MESSAGE,
+    data: {
+      embeds: [
+        {
+          title: `⚔️ 決鬥交卷完成！你答對 ${correctCount}／${session.questions.length} 題`,
+          description: `⏱️ 耗時：**${(durationMs / 1000).toFixed(1)} 秒**\n${footerNote}`,
+          color: 0xf59e0b,
+          fields,
+        },
+      ],
+      components: [],
+    },
+  });
+}
+
+async function handleDuelCheckButton(interaction, env, duelId) {
+  const duel = await getKVJson(env.QUIZ_KV, `duel:${duelId}`);
+  if (!duel) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.UPDATE_MESSAGE,
+      data: { content: "⏰ 這場決鬥戰帖已過期。", embeds: [], components: [] },
+    });
+  }
+
+  const cId = duel.challenger.id;
+  const oId = duel.opponent.id;
+  const rC = duel.results?.[cId];
+  const rO = duel.results?.[oId];
+
+  // 雙方都完賽且尚未結算 → 正式結算勝敗場＋頒發決鬥徽章
+  if (rC && rO && !duel.settled) {
+    let winnerId = null;
+    if (rC.correct > rO.correct) winnerId = cId;
+    else if (rO.correct > rC.correct) winnerId = oId;
+    else if (rC.durationMs < rO.durationMs) winnerId = cId;
+    else if (rO.durationMs < rC.durationMs) winnerId = oId;
+
+    duel.settled = true;
+    duel.winnerId = winnerId;
+
+    const [pCRaw, pORaw] = await Promise.all([
+      getKVJson(env.QUIZ_KV, `user:${cId}`),
+      getKVJson(env.QUIZ_KV, `user:${oId}`),
+    ]);
+    const pC = ensureProfile(pCRaw, duel.challenger.name);
+    const pO = ensureProfile(pORaw, duel.opponent.name);
+
+    if (winnerId === cId) {
+      pC.duel.wins += 1;
+      pO.duel.losses += 1;
+    } else if (winnerId === oId) {
+      pO.duel.wins += 1;
+      pC.duel.losses += 1;
+    } else {
+      pC.duel.draws += 1;
+      pO.duel.draws += 1;
+    }
+
+    evaluateBadges(pC);
+    evaluateBadges(pO);
+
+    await Promise.all([
+      env.QUIZ_KV.put(`duel:${duel.id}`, JSON.stringify(duel), { expirationTtl: 60 * 60 * 24 }),
+      env.QUIZ_KV.put(`user:${cId}`, JSON.stringify(pC)),
+      env.QUIZ_KV.put(`user:${oId}`, JSON.stringify(pO)),
+    ]);
+  }
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.UPDATE_MESSAGE,
+    data: buildDuelPublicCard(duel),
   });
 }
 
@@ -441,7 +1109,7 @@ async function handleRankCommand(env) {
               inline: false,
             },
           ],
-          footer: { text: "輸入 /me 可查看個人專屬戰績與連勝紀錄（僅自己可見）" },
+          footer: { text: "/me 看戰績與徽章｜/practice 隨時刷題｜/wrong 錯題重考｜/duel 雙人 PK" },
         },
       ],
     },
@@ -453,22 +1121,23 @@ async function handleMeCommand(interaction, env) {
   const displayName = getDisplayName(interaction);
   const weekId = getCurrentTaiwanWeekId();
 
-  const [profile, weekLb, totalLb] = await Promise.all([
+  const [existingProfile, weekLb, totalLb] = await Promise.all([
     getKVJson(env.QUIZ_KV, `user:${userId}`),
     getKVJson(env.QUIZ_KV, `lb:week:${weekId}`, {}),
     getKVJson(env.QUIZ_KV, "lb:total", {}),
   ]);
 
-  if (!profile) {
+  if (!existingProfile) {
     return jsonResponse({
       type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
       data: {
-        content: `👋 嗨 **${displayName}**！你還沒有交卷紀錄喔，快去點選今天的 A/B/C/D 測驗按鈕完成全部題目開始累積積分吧！`,
+        content: `👋 嗨 **${displayName}**！你還沒有測驗紀錄喔，快去點選今天的 A/B/C/D 按鈕，或輸入 \`/practice\` 開始累積戰績吧！`,
         flags: EPHEMERAL_FLAG,
       },
     });
   }
 
+  const profile = ensureProfile(existingProfile, displayName);
   const wStats = profile.weekly?.[weekId] || { score: 0, answered: 0, correct: 0 };
   const totalRate = profile.total_answered
     ? Math.round((profile.total_correct / profile.total_answered) * 100)
@@ -481,6 +1150,12 @@ async function handleMeCommand(interaction, env) {
   const totalOrder = sortLeaderboardEntries(totalLb);
   const weekRank = weekOrder.findIndex((e) => e.userId === userId) + 1;
   const totalRank = totalOrder.findIndex((e) => e.userId === userId) + 1;
+
+  const wrongCount = Object.keys(profile.wrong_bank || {}).length;
+  const badgeList = (profile.badges || [])
+    .filter((k) => BADGES[k])
+    .map((k) => `${BADGES[k].icon} **${BADGES[k].name}**`)
+    .join("　");
 
   return jsonResponse({
     type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
@@ -502,8 +1177,17 @@ async function handleMeCommand(interaction, env) {
               inline: true,
             },
             {
-              name: "🔥 連勝紀錄（Streak）",
-              value: `目前連勝：**${profile.streak || 0} 天**｜最高紀錄：**${profile.max_streak || 0} 天**\n*(連勝第 3 天起每日 +5 分、第 7 天起每日 +10 分)*`,
+              name: "🔥 連勝與練功統計",
+              value: [
+                `目前連勝：**${profile.streak || 0} 天**（最高 ${profile.max_streak || 0} 天）`,
+                `📕 錯題本剩餘：**${wrongCount} 題**（已畢業 ${profile.wrong_graduated} 題）｜⚡ 刷題：**${profile.practice_sessions} 次**`,
+                `⚔️ 決鬥戰績：**${profile.duel.wins} 勝 ${profile.duel.losses} 敗 ${profile.duel.draws} 平**`,
+              ].join("\n"),
+              inline: false,
+            },
+            {
+              name: `🏅 已收藏成就徽章（${profile.badges.length}／${Object.keys(BADGES).length}）`,
+              value: badgeList || "尚未解鎖徽章，快去完成一次測驗或刷題拿第一枚吧！",
               inline: false,
             },
           ],
@@ -519,9 +1203,7 @@ function checkAdminAuth(request, env) {
 }
 
 async function handleAdminRegisterRound(request, env) {
-  if (!checkAdminAuth(request, env)) {
-    return jsonResponse({ error: "Unauthorized" }, 401);
-  }
+  if (!checkAdminAuth(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
   const body = await request.json();
   if (!body.round_id || !Array.isArray(body.questions) || body.questions.length === 0) {
     return jsonResponse({ error: "Missing required fields: round_id, questions" }, 400);
@@ -532,10 +1214,19 @@ async function handleAdminRegisterRound(request, env) {
   return jsonResponse({ ok: true, round_id: body.round_id, count: body.questions.length });
 }
 
-async function handleAdminLeaderboard(request, env) {
-  if (!checkAdminAuth(request, env)) {
-    return jsonResponse({ error: "Unauthorized" }, 401);
+async function handleAdminSyncQuestions(request, env) {
+  if (!checkAdminAuth(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
+  const body = await request.json();
+  const questions = body.questions;
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return jsonResponse({ error: "Missing questions array" }, 400);
   }
+  await env.QUIZ_KV.put("question_bank", JSON.stringify(questions));
+  return jsonResponse({ ok: true, synced: questions.length });
+}
+
+async function handleAdminLeaderboard(request, env) {
+  if (!checkAdminAuth(request, env)) return jsonResponse({ error: "Unauthorized" }, 401);
   const url = new URL(request.url);
   const weekId = url.searchParams.get("week_id") || getCurrentTaiwanWeekId();
   const [weekLb, totalLb] = await Promise.all([
@@ -554,11 +1245,15 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({ ok: true, service: "discord-study-quiz-worker" });
+      return jsonResponse({ ok: true, service: "discord-study-quiz-worker", version: "2.0" });
     }
 
     if (request.method === "POST" && url.pathname === "/admin/register-round") {
       return handleAdminRegisterRound(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/admin/sync-questions") {
+      return handleAdminSyncQuestions(request, env);
     }
 
     if (request.method === "GET" && url.pathname === "/admin/leaderboard") {
@@ -568,9 +1263,7 @@ export default {
     if (request.method === "POST" && (url.pathname === "/" || url.pathname === "/interactions")) {
       const rawBody = await request.text();
       const isValid = await verifyDiscordSignature(request, rawBody, env.DISCORD_PUBLIC_KEY);
-      if (!isValid) {
-        return new Response("Invalid request signature", { status: 401 });
-      }
+      if (!isValid) return new Response("Invalid request signature", { status: 401 });
 
       const interaction = JSON.parse(rawBody);
 
@@ -582,6 +1275,9 @@ export default {
         const name = interaction.data?.name;
         if (name === "rank") return handleRankCommand(env);
         if (name === "me") return handleMeCommand(interaction, env);
+        if (name === "practice") return handlePracticeCommand(interaction, env);
+        if (name === "wrong") return handleWrongCommand(interaction, env);
+        if (name === "duel") return handleDuelCommand(interaction, env);
         return jsonResponse({
           type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
           data: { content: "未知的指令。", flags: EPHEMERAL_FLAG },
@@ -589,7 +1285,27 @@ export default {
       }
 
       if (interaction.type === INTERACTION_TYPE.MESSAGE_COMPONENT) {
-        return handleQuizButton(interaction, env);
+        const customId = interaction.data?.custom_id || "";
+        const parts = customId.split(":");
+        if (parts[0] === "quiz" && parts.length === 4) {
+          return handleOfficialQuizButton(interaction, env, parts);
+        }
+        if (parts[0] === "priv" && parts.length === 4) {
+          return handlePrivateQuizButton(interaction, env, parts);
+        }
+        if (parts[0] === "duelstart" && parts.length === 2) {
+          return handleDuelStartButton(interaction, env, parts[1]);
+        }
+        if (parts[0] === "duelans" && parts.length === 4) {
+          return handleDuelAnswerButton(interaction, env, parts);
+        }
+        if (parts[0] === "duelcheck" && parts.length === 2) {
+          return handleDuelCheckButton(interaction, env, parts[1]);
+        }
+        return jsonResponse({
+          type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: { content: "⚠️ 無法辨識這個按鈕，請稍後再試。", flags: EPHEMERAL_FLAG },
+        });
       }
 
       return jsonResponse({ error: "Unhandled interaction type" }, 400);

@@ -402,7 +402,9 @@ def format_rank_lines(entries: list[dict], limit: int = 10) -> str:
         rate = round((correct / answered) * 100) if answered else 0
         streak = item.get("streak", 0)
         streak_str = f"｜🔥{streak}天" if streak else ""
-        lines.append(f"{prefix} **{item['name']}** — **{item['score']} 分**（正確率 {rate}%{streak_str}）")
+        badges = item.get("badge_count", 0)
+        badge_str = f"｜🏅{badges}" if badges else ""
+        lines.append(f"{prefix} **{item['name']}** — **{item['score']} 分**（正確率 {rate}%{streak_str}{badge_str}）")
     return "\n".join(lines)
 
 
@@ -444,9 +446,47 @@ def run_summary():
     print(f"已公布 {week_id} 週榜與總榜！")
 
 
+def run_sync_questions():
+    raw = load_json(QUESTIONS_FILE, {"questions": []})
+    questions = raw.get("questions", []) if isinstance(raw, dict) else raw
+    if not questions:
+        raise RuntimeError("quiz/questions.json 內無任何題目可同步")
+    compact = [
+        {
+            "id": q["id"],
+            "book": q["book"],
+            "card_title": q["card_title"],
+            "type": q.get("type", "實戰題"),
+            "question": q["question"],
+            "options": q["options"],
+            "answer": q["answer"],
+            "explanation": q["explanation"],
+        }
+        for q in questions
+    ]
+    if DRY_RUN:
+        print(f"[DRY_RUN] Sync {len(compact)} questions to Cloudflare KV")
+        return
+    if not QUIZ_WORKER_URL or not QUIZ_ADMIN_SECRET:
+        raise RuntimeError("缺少環境變數 QUIZ_WORKER_URL 或 QUIZ_ADMIN_SECRET")
+    status, resp = http_json(
+        "POST",
+        f"{QUIZ_WORKER_URL}/admin/sync-questions",
+        headers={"Authorization": f"Bearer {QUIZ_ADMIN_SECRET}"},
+        payload={"questions": compact},
+    )
+    print(f"題庫同步到 Cloudflare KV 成功！（HTTP {status}，共 {resp.get('synced', len(compact))} 題）")
+
+
 def run_register_commands():
-    if not DISCORD_BOT_TOKEN or not DISCORD_APP_ID:
+    if not DRY_RUN and (not DISCORD_BOT_TOKEN or not DISCORD_APP_ID):
         raise RuntimeError("缺少環境變數 DISCORD_BOT_TOKEN 或 DISCORD_APP_ID")
+
+    raw = load_json(QUESTIONS_FILE, {"questions": []})
+    questions = raw.get("questions", []) if isinstance(raw, dict) else raw
+    books = sorted({q["book"] for q in questions if q.get("book")})[:25]
+    book_choices = [{"name": b, "value": b} for b in books]
+
     commands = [
         {
             "name": "rank",
@@ -455,8 +495,47 @@ def run_register_commands():
         },
         {
             "name": "me",
-            "description": "查看自己的本週積分、總分、答題正確率與連勝天數（僅自己可見）",
+            "description": "查看自己的積分、正確率、連勝、錯題數、決鬥戰績與成就徽章（僅自己可見）",
             "type": 1,
+        },
+        {
+            "name": "practice",
+            "description": "隨時單人私密刷 3 題複習（可指定書名，不影響週榜公平）",
+            "type": 1,
+            "options": [
+                {
+                    "name": "book",
+                    "description": "指定要複習的書籍（留空則從全部書籍隨機抽題）",
+                    "type": 3,
+                    "required": False,
+                    "choices": book_choices,
+                }
+            ],
+        },
+        {
+            "name": "wrong",
+            "description": "從個人錯題本抽 3 題私密重考（連續答對 2 次即畢業移出錯題本！）",
+            "type": 1,
+        },
+        {
+            "name": "duel",
+            "description": "向群組朋友發起 3 題讀書 PK 決鬥（考相同 3 題，同分比速度！）",
+            "type": 1,
+            "options": [
+                {
+                    "name": "opponent",
+                    "description": "選擇你要挑戰的群組朋友",
+                    "type": 6,
+                    "required": True,
+                },
+                {
+                    "name": "book",
+                    "description": "指定決鬥書籍（留空則全書庫隨機抽 3 題）",
+                    "type": 3,
+                    "required": False,
+                    "choices": book_choices,
+                },
+            ],
         },
     ]
     if DRY_RUN:
@@ -472,8 +551,9 @@ def run_register_commands():
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("daily", "weekend", "summary", "register-commands"):
-        print("用法：python3 scripts/send_quiz.py [daily|weekend|summary|register-commands]")
+    valid_modes = ("daily", "weekend", "summary", "register-commands", "sync-questions")
+    if len(sys.argv) < 2 or sys.argv[1] not in valid_modes:
+        print(f"用法：python3 scripts/send_quiz.py [{'|'.join(valid_modes)}]")
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "daily":
@@ -484,6 +564,8 @@ def main():
         run_summary()
     elif mode == "register-commands":
         run_register_commands()
+    elif mode == "sync-questions":
+        run_sync_questions()
 
 
 if __name__ == "__main__":
