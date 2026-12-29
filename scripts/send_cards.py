@@ -238,7 +238,12 @@ def run_book_mode():
             return
         current_book = next_books[0]
         state["current_book"] = current_book
-        state["next_batch_index"] = 0
+        paused = state.get("paused_books") or {}
+        state["next_batch_index"] = int(paused.pop(current_book, 0))
+        if paused:
+            state["paused_books"] = paused
+        elif "paused_books" in state:
+            del state["paused_books"]
         state["book_queue"] = [name for name in state.get("book_queue", []) if name != current_book]
 
     book_dir = CARDS_DIR / current_book
