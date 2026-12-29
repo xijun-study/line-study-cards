@@ -1,6 +1,6 @@
 {
-  "current_book": "《活出意義來》_完整長圖",
-  "next_batch_index": 0,
+  "current_book": "《大人學選擇》_完整長圖",
+  "next_batch_index": 3,
   "completed_books": [
     "《阿德勒心理學》_完整長圖"
   ],
@@ -57,7 +57,7 @@
   ],
   "review_round": 1,
   "book_queue": [
-    "《大人學選擇》_完整長圖",
+    "《活出意義來》_完整長圖",
     "《大人學破局思考》_完整長圖",
     "《造局者》_完整長圖",
     "《成為自由人》_完整長圖",
@@ -167,8 +167,5 @@
     "theme_02",
     "theme_03"
   ],
-  "themes_round": 1,
-  "paused_books": {
-    "《大人學選擇》_完整長圖": 3
-  }
+  "themes_round": 1
 }
