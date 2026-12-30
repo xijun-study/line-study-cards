@@ -19,12 +19,15 @@ const INTERACTION_TYPE = {
   PING: 1,
   APPLICATION_COMMAND: 2,
   MESSAGE_COMPONENT: 3,
+  MODAL_SUBMIT: 5,
 };
 
 const RESPONSE_TYPE = {
   PONG: 1,
   CHANNEL_MESSAGE_WITH_SOURCE: 4,
+  DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE: 5,
   UPDATE_MESSAGE: 7,
+  MODAL: 9,
 };
 
 const EPHEMERAL_FLAG = 64;
@@ -1628,12 +1631,432 @@ loadBoard().catch(() => {
 </body>
 </html>`;
 
+// ============================================================
+// 費曼口說筆記 v1（混合型 AI 教練 + 去贅詞精修 + /mynotes）
+// ============================================================
+
+const FEYNMAN_DAILY_BONUS = 20;
+
+function getCurrentTaiwanDateStr(now = new Date()) {
+  const twMs = now.getTime() + 8 * 60 * 60 * 1000;
+  return new Date(twMs).toISOString().slice(0, 10);
+}
+
+async function handleAdminSyncFeynmanCards(request, env) {
+  if (!checkAdminAuth(request, env)) return new Response("Unauthorized", { status: 401 });
+  const body = await request.json();
+  const cards = Array.isArray(body?.cards) ? body.cards : [];
+  await env.QUIZ_KV.put("feynman:bank", JSON.stringify(cards));
+  return jsonResponse({ ok: true, synced: cards.length });
+}
+
+async function handleAdminRegisterFeynmanRound(request, env) {
+  if (!checkAdminAuth(request, env)) return new Response("Unauthorized", { status: 401 });
+  const body = await request.json();
+  if (!body?.round_id || !Array.isArray(body?.cards) || !body.cards.length) {
+    return jsonResponse({ error: "Invalid feynman round payload" }, 400);
+  }
+  await env.QUIZ_KV.put(`feynman_round:${body.round_id}`, JSON.stringify(body), {
+    expirationTtl: 60 * 60 * 24 * 14,
+  });
+  await env.QUIZ_KV.put("feynman:latest_round", JSON.stringify({
+    round_id: body.round_id,
+    date: body.date,
+    book: body.book,
+    count: body.cards.length,
+  }));
+  return jsonResponse({ ok: true, round_id: body.round_id, count: body.cards.length });
+}
+
+async function callGeminiFeynmanCoach(env, card, userAnswer) {
+  const apiKey = (env.GEMINI_API_KEY || "").trim();
+  const model = (env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+  if (!apiKey) {
+    throw new Error("尚未在 Cloudflare Worker 設定 GEMINI_API_KEY");
+  }
+
+  const systemInstruction = `你是一位結合《費曼學習法》與金益漢《巨人筆記》的「混合型 AI 讀書教練」。
+你的任務是批改使用者的「口語語音轉文字」讀書卡片輸出，語氣必須：
+- 先肯定講對的地方，讓人有動力繼續輸出
+- **直接、誠實、明確點出哪裡講得不好**（例如：只是在背標題/講套話、邏輯跳躍、漏掉最關鍵觀念、舉例貼不貼切、或跟卡片原意相反），不要敷衍說「都很棒！」
+- 把口語裡的贅詞（嗯、啊、就是、然後、那個、我覺得好像…）清乾淨，**嚴格保留使用者的原意、口吻與自身例子**，整理成一段 2～4 行可直接貼進 Obsidian 的乾淨筆記！
+
+請「只」回傳合法 JSON（不要 markdown code fence），格式如下：
+{
+  "score_accuracy": 0到10的整數（反映核心概念理解準確度）,
+  "has_personal_link": true或false（使用者是否有連結到自己的生活經驗、例子或自身行動）,
+  "polished_note": "去贅詞、保留原意的精修版個人筆記（2～4行繁體中文，不幫使用者硬塞他沒講到的觀念）",
+  "strength": "肯定使用者講對的核心（1～2句，具體引用他講得好的點）",
+  "weakness": "直接點出哪裡講得不好／漏掉的關鍵拼圖／哪裡太模糊或像套話（2～3句，溫和但絕不打哈哈，要讓人真的學到東西）",
+  "next_action": "1 句具體可執行的明日小行動（優先從使用者的話或卡片總結提煉）"
+}`;
+
+  const userPrompt = `【書籍】${card.book}
+【卡片標題】${card.card_title}
+【原卡片核心觀點（批改依據）】
+${card.core_points}
+【原卡片建議行動】${card.action || "無"}
+
+【給使用者的問題】${card.prompt}
+【使用者的口語回答（語音轉文字）】
+${userAnswer}`;
+
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.35,
+        responseMimeType: "application/json",
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API HTTP ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const data = await res.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  if (!rawText) throw new Error("Gemini API 回傳空白內容");
+
+  const cleaned = rawText.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+  const parsed = JSON.parse(cleaned);
+  return {
+    score_accuracy: Math.max(0, Math.min(10, Number(parsed.score_accuracy) || 0)),
+    has_personal_link: Boolean(parsed.has_personal_link),
+    polished_note: String(parsed.polished_note || "").trim(),
+    strength: String(parsed.strength || "").trim(),
+    weakness: String(parsed.weakness || "").trim(),
+    next_action: String(parsed.next_action || card.action || "").trim(),
+  };
+}
+
+async function sendFollowupMessage(appId, token, payload) {
+  const url = `https://discord.com/api/v10/webhooks/${appId}/${token}`;
+  await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function handleFeynmanButton(interaction, env, roundId, idxStr) {
+  const idx = Number(idxStr);
+  const round = await getKVJson(env.QUIZ_KV, `feynman_round:${roundId}`);
+  if (!round) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "⚠️ 找不到這場費曼練習（可能已過期），請輸入 `/feynman` 查看最新場次。", flags: EPHEMERAL_FLAG },
+    });
+  }
+  const card = round.cards.find((c) => Number(c.index) === idx);
+  if (!card) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "⚠️ 找不到這張卡片資料。", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  const title = `第 ${idx} 張｜${card.card_title}`.slice(0, 45);
+  return jsonResponse({
+    type: RESPONSE_TYPE.MODAL,
+    data: {
+      custom_id: `feynmodal:${roundId}:${idx}`,
+      title,
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4, // TEXT_INPUT
+              custom_id: "answer_text",
+              style: 2, // PARAGRAPH
+              label: "用白話講 20～40 秒（可點手機麥克風語音轉文字）",
+              placeholder: card.prompt.slice(0, 95),
+              required: true,
+              min_length: 8,
+              max_length: 1500,
+            },
+          ],
+        },
+      ],
+    },
+  });
+}
+
+async function processFeynmanSubmission(interaction, env, roundId, idx, userAnswer) {
+  const appId = interaction.application_id;
+  const token = interaction.token;
+  const userId = getUserId(interaction);
+  const displayName = getDisplayName(interaction);
+
+  try {
+    const round = await getKVJson(env.QUIZ_KV, `feynman_round:${roundId}`);
+    if (!round) {
+      await sendFollowupMessage(appId, token, {
+        content: "⚠️ 找不到這場費曼練習資料，請改用 `/feynman` 查看最新場次。",
+        flags: EPHEMERAL_FLAG,
+      });
+      return;
+    }
+    const card = round.cards.find((c) => Number(c.index) === idx);
+    if (!card) {
+      await sendFollowupMessage(appId, token, {
+        content: "⚠️ 找不到這張卡片資料。",
+        flags: EPHEMERAL_FLAG,
+      });
+      return;
+    }
+
+    const result = await callGeminiFeynmanCoach(env, card, userAnswer);
+
+    // 計算分數：鼓勵輸出 + 連結生活經驗 + 準確度 + 4 張全制霸
+    const basePts = 15;
+    const linkBonus = result.has_personal_link ? 5 : 0;
+    const accBonus = result.score_accuracy >= 8 ? 5 : 0;
+    let earnedPts = basePts + linkBonus + accBonus;
+
+    // 檢查當日 4 張完成進度
+    const progKey = `feynman_prog:${roundId}:${userId}`;
+    const prog = (await getKVJson(env.QUIZ_KV, progKey, null)) || { done: [], bonus_awarded: false };
+    const isFirstTimeForCard = !prog.done.includes(idx);
+    if (isFirstTimeForCard) prog.done.push(idx);
+
+    let allClearBonus = 0;
+    if (prog.done.length >= round.cards.length && !prog.bonus_awarded) {
+      allClearBonus = FEYNMAN_DAILY_BONUS;
+      prog.bonus_awarded = true;
+    }
+    await env.QUIZ_KV.put(progKey, JSON.stringify(prog), { expirationTtl: 60 * 60 * 24 * 14 });
+
+    // 更新個人戰績與連勝（只有首次完成這張卡才重複給分，重講覆蓋精修筆記不重複刷分）
+    const profileKey = `user:${userId}`;
+    const profile = ensureProfile(await getKVJson(env.QUIZ_KV, profileKey, null), displayName);
+    const weekId = getCurrentTaiwanWeekId();
+    const todayStr = getCurrentTaiwanDateStr();
+    let streakBonus = 0;
+
+    if (isFirstTimeForCard) {
+      if (profile.last_quiz_date !== todayStr) {
+        const d = diffDays(profile.last_quiz_date, todayStr);
+        profile.streak = d === 1 ? (profile.streak || 0) + 1 : 1;
+        profile.max_streak = Math.max(profile.max_streak || 0, profile.streak);
+        profile.last_quiz_date = todayStr;
+        streakBonus = calcStreakBonus(profile.streak);
+      }
+      const totalAdd = earnedPts + allClearBonus + streakBonus;
+      profile.total_score = (profile.total_score || 0) + totalAdd;
+      profile.total_answered = (profile.total_answered || 0) + 1;
+      if (result.score_accuracy >= 6) profile.total_correct = (profile.total_correct || 0) + 1;
+      profile.feynman_count = (profile.feynman_count || 0) + 1;
+      if (!profile.weekly[weekId]) {
+        profile.weekly[weekId] = { score: 0, answered: 0, correct: 0 };
+      }
+      profile.weekly[weekId].score += totalAdd;
+      profile.weekly[weekId].answered += 1;
+      if (result.score_accuracy >= 6) profile.weekly[weekId].correct += 1;
+      await env.QUIZ_KV.put(profileKey, JSON.stringify(profile));
+      earnedPts = totalAdd;
+    } else {
+      earnedPts = 0;
+    }
+
+    // 儲存去贅詞精修版個人筆記（同張卡重講會更新為最新版本）
+    const notesKey = `feynman_notes:${userId}`;
+    const notes = (await getKVJson(env.QUIZ_KV, notesKey, [])) || [];
+    const newEntry = {
+      date: todayStr,
+      book: card.book,
+      card_title: card.card_title,
+      card_path: card.card_path,
+      polished_note: result.polished_note,
+      weakness: result.weakness,
+      next_action: result.next_action,
+      score_accuracy: result.score_accuracy,
+    };
+    const filtered = notes.filter((n) => n.card_path !== card.card_path);
+    filtered.unshift(newEntry);
+    await env.QUIZ_KV.put(notesKey, JSON.stringify(filtered.slice(0, 60)));
+
+    const progressBadge = `${prog.done.length}／${round.cards.length}`;
+    const scoreLines = isFirstTimeForCard
+      ? `**+${earnedPts} 分**（輸出 +${basePts}${linkBonus ? `｜生活連結 +${linkBonus}` : ""}${accBonus ? `｜精準 +${accBonus}` : ""}${streakBonus ? `｜連勝 +${streakBonus}` : ""}${allClearBonus ? `｜🏆全制霸 +${allClearBonus}` : ""}）`
+      : "已更新為最新版精修筆記（同一張重講不重複計分）";
+
+    const fields = [
+      {
+        name: "✨ 你的去贅詞精修版（可直接貼 Obsidian）",
+        value: `>>> ${result.polished_note || "（精修失敗，請稍後再試）"}`.slice(0, 1020),
+        inline: false,
+      },
+      {
+        name: "✅ 你抓對的核心",
+        value: (result.strength || "有跨出第一步開口輸出就很讚！").slice(0, 1020),
+        inline: false,
+      },
+      {
+        name: "⚠️ 這裡可以講更好（盲點直擊）",
+        value: (result.weakness || "暫無明顯盲點，繼續保持！").slice(0, 1020),
+        inline: false,
+      },
+      {
+        name: "🎯 明日一句話小行動",
+        value: (result.next_action || card.action || "明天挑一個小情境試著應用！").slice(0, 1020),
+        inline: false,
+      },
+    ];
+
+    const footerText = `理解度 ${result.score_accuracy}/10｜今日進度 ${progressBadge}｜🔥 連勝 ${profile.streak || 0} 天｜輸入 /mynotes 匯出筆記`;
+
+    await sendFollowupMessage(appId, token, {
+      content: allClearBonus ? "🎉 **太強啦！今天 4 張卡片全部講完，解鎖今日全制霸 +20 分！**" : undefined,
+      embeds: [
+        {
+          title: `🤖 AI 教練批改｜${card.card_title}`,
+          description: `${scoreLines}\n📚 ${card.book}`,
+          color: result.score_accuracy >= 7 ? 0x10B981 : 0xF59E0B,
+          fields,
+          footer: { text: footerText },
+        },
+      ],
+      flags: EPHEMERAL_FLAG,
+    });
+  } catch (err) {
+    await sendFollowupMessage(appId, token, {
+      content: `⚠️ AI 批改暫時失敗了：${String(err.message || err).slice(0, 220)}\n請確認 Cloudflare Worker 是否已設定 \`GEMINI_API_KEY\`，或稍後再點按鈕試一次。`,
+      flags: EPHEMERAL_FLAG,
+    });
+  }
+}
+
+async function handleFeynmanModalSubmit(interaction, env, ctx, parts) {
+  const roundId = parts[1];
+  const idx = Number(parts[2]);
+  const rows = interaction.data?.components || [];
+  let userAnswer = "";
+  for (const row of rows) {
+    for (const comp of row.components || []) {
+      if (comp.custom_id === "answer_text") {
+        userAnswer = (comp.value || "").trim();
+      }
+    }
+  }
+  if (!userAnswer) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "⚠️ 沒有收到你的回答文字，請再試一次。", flags: EPHEMERAL_FLAG },
+    });
+  }
+
+  ctx.waitUntil(processFeynmanSubmission(interaction, env, roundId, idx, userAnswer));
+  return jsonResponse({
+    type: RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+    data: { flags: EPHEMERAL_FLAG },
+  });
+}
+
+async function handleFeynmanCommand(interaction, env) {
+  const latest = await getKVJson(env.QUIZ_KV, "feynman:latest_round", null);
+  if (!latest?.round_id) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "還沒有今天的費曼口說場次喔！晚上 20:00 自動發題後再來試試～",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+  const round = await getKVJson(env.QUIZ_KV, `feynman_round:${latest.round_id}`, null);
+  if (!round) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { content: "找不到最新場次資料，請等待晚上 20:00 發題。", flags: EPHEMERAL_FLAG },
+    });
+  }
+  const userId = getUserId(interaction);
+  const prog = (await getKVJson(env.QUIZ_KV, `feynman_prog:${round.round_id}:${userId}`, null)) || { done: [] };
+
+  const lines = round.cards.map((c) => {
+    const done = prog.done.includes(c.index);
+    return `${done ? "✅" : "⬜"} **第 ${c.index} 張｜${c.card_title}**\n　${c.prompt}`;
+  });
+
+  const buttons = round.cards.map((c) => ({
+    type: 2,
+    style: prog.done.includes(c.index) ? 2 : 3,
+    label: prog.done.includes(c.index) ? `重講第 ${c.index} 張` : `🎤 講第 ${c.index} 張`,
+    custom_id: `feynbtn:${round.round_id}:${c.index}`,
+  }));
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: {
+      embeds: [
+        {
+          title: `🎤 今日費曼口說進度（${prog.done.length}／${round.cards.length}）｜${round.date}`,
+          description: `📚 ${round.book}\n\n${lines.join("\n\n")}`,
+          color: prog.done.length >= round.cards.length ? 0x10B981 : 0x6366F1,
+          footer: { text: "點下方按鈕可用手機麥克風語音轉文字｜批改僅自己可見" },
+        },
+      ],
+      components: [{ type: 1, components: buttons.slice(0, 5) }],
+      flags: EPHEMERAL_FLAG,
+    },
+  });
+}
+
+async function handleMyNotesCommand(interaction, env) {
+  const userId = getUserId(interaction);
+  const count = Math.min(20, Math.max(1, Number(getOptionValue(interaction, "count")) || 8));
+  const notes = (await getKVJson(env.QUIZ_KV, `feynman_notes:${userId}`, [])) || [];
+  if (!notes.length) {
+    return jsonResponse({
+      type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: "你還沒有儲存的費曼精修筆記喔！先點按鈕講完第 1 張卡片，AI 就會自動幫你存進這裡～",
+        flags: EPHEMERAL_FLAG,
+      },
+    });
+  }
+
+  const picked = notes.slice(0, count);
+  let md = picked
+    .map(
+      (n) =>
+        `### ${n.card_title}（${n.book}｜${n.date}）\n- 我的話：${n.polished_note.replace(/\n+/g, " ")}\n- 小行動：${n.next_action}`
+    )
+    .join("\n\n");
+
+  if (md.length > 1800) {
+    md = md.slice(0, 1790) + "\n…（篇幅上限，可調小 count 再匯出）";
+  }
+
+  return jsonResponse({
+    type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: {
+      content: `📒 **你最近的 ${picked.length} 張《巨人筆記》（共累計 ${notes.length} 張，直接全選複製貼進 Obsidian 就能用！）**\n\`\`\`markdown\n${md}\n\`\`\``,
+      flags: EPHEMERAL_FLAG,
+    },
+  });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({ ok: true, service: "discord-study-quiz-worker", version: "3.0" });
+      return jsonResponse({
+        ok: true,
+        service: "discord-study-quiz-worker",
+        version: "4.0",
+        feynman: true,
+        gemini_configured: Boolean((env.GEMINI_API_KEY || "").trim()),
+      });
     }
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/board")) {
@@ -1655,6 +2078,14 @@ export default {
       return handleAdminSyncQuestions(request, env);
     }
 
+    if (request.method === "POST" && url.pathname === "/admin/sync-feynman-cards") {
+      return handleAdminSyncFeynmanCards(request, env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/admin/register-feynman-round") {
+      return handleAdminRegisterFeynmanRound(request, env);
+    }
+
     if (request.method === "GET" && url.pathname === "/admin/leaderboard") {
       return handleAdminLeaderboard(request, env);
     }
@@ -1672,6 +2103,8 @@ export default {
 
       if (interaction.type === INTERACTION_TYPE.APPLICATION_COMMAND) {
         const name = interaction.data?.name;
+        if (name === "feynman") return handleFeynmanCommand(interaction, env);
+        if (name === "mynotes") return handleMyNotesCommand(interaction, env);
         if (name === "rank") return handleRankCommand(env);
         if (name === "me") return handleMeCommand(interaction, env);
         if (name === "practice") return handlePracticeCommand(interaction, env);
@@ -1683,9 +2116,24 @@ export default {
         });
       }
 
+      if (interaction.type === INTERACTION_TYPE.MODAL_SUBMIT) {
+        const customId = interaction.data?.custom_id || "";
+        const parts = customId.split(":");
+        if (parts[0] === "feynmodal" && parts.length === 3) {
+          return handleFeynmanModalSubmit(interaction, env, ctx, parts);
+        }
+        return jsonResponse({
+          type: RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: { content: "⚠️ 無法辨識這個表單，請稍後再試。", flags: EPHEMERAL_FLAG },
+        });
+      }
+
       if (interaction.type === INTERACTION_TYPE.MESSAGE_COMPONENT) {
         const customId = interaction.data?.custom_id || "";
         const parts = customId.split(":");
+        if (parts[0] === "feynbtn" && parts.length === 3) {
+          return handleFeynmanButton(interaction, env, parts[1], parts[2]);
+        }
         if (parts[0] === "quiz" && parts.length === 4) {
           return handleOfficialQuizButton(interaction, env, parts);
         }

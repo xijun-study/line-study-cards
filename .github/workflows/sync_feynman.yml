@@ -1,0 +1,23 @@
+name: ⚙️ 同步費曼題庫與指令（/feynman、/mynotes）
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sync-feynman:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得最新腳本與費曼題庫
+        uses: actions/checkout@v4
+
+      - name: 同步 171 張費曼引導卡到 Cloudflare KV
+        env:
+          QUIZ_WORKER_URL: ${{ secrets.QUIZ_WORKER_URL }}
+          QUIZ_ADMIN_SECRET: ${{ secrets.QUIZ_ADMIN_SECRET }}
+        run: python3 scripts/send_feynman.py sync-cards
+
+      - name: 註冊 Discord 斜線指令（含 /feynman 與 /mynotes）
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_APP_ID: "1583675617772175563"
+        run: python3 scripts/send_feynman.py register-commands
