@@ -1,9 +1,10 @@
 name: 📝 平日讀書小測驗（週一～週六 20:00）
 
 on:
-  schedule:
-    # 週一～週六台灣時間 20:00（UTC 12:00）
-    - cron: '0 12 * * 1-6'
+  # 已暫停自動排程（改版為費曼回想＋AI 批改中）
+  # schedule:
+  #   # 週一～週六台灣時間 20:00（UTC 12:00）
+  #   - cron: '0 12 * * 1-6'
   workflow_dispatch:
 
 permissions:

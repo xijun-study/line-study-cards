@@ -1,9 +1,10 @@
 name: 🏆 週末大挑戰（每週日 20:00 雙倍分數）
 
 on:
-  schedule:
-    # 每週日台灣時間 20:00（UTC 12:00）
-    - cron: '0 12 * * 0'
+  # 已暫停自動排程（改版為費曼回想＋AI 批改中）
+  # schedule:
+  #   # 每週日台灣時間 20:00（UTC 12:00）
+  #   - cron: '0 12 * * 0'
   workflow_dispatch:
 
 permissions:

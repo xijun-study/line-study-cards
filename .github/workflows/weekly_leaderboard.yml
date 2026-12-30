@@ -1,9 +1,10 @@
 name: 👑 每週排行榜結算（每週日 22:00）
 
 on:
-  schedule:
-    # 每週日台灣時間 22:00（UTC 14:00）
-    - cron: '0 14 * * 0'
+  # 已暫停自動排程（改版為費曼回想＋AI 批改中）
+  # schedule:
+  #   # 每週日台灣時間 22:00（UTC 14:00）
+  #   - cron: '0 14 * * 0'
   workflow_dispatch:
 
 jobs:
