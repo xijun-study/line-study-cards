@@ -1718,18 +1718,24 @@ ${userAnswer}`;
       },
     });
 
-  let res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: makeBody(true),
-  });
+  const callWithTimeout = async (includeThinking) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      return await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: makeBody(includeThinking),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
+  let res = await callWithTimeout(true);
   if (res.status === 400) {
-    res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: makeBody(false),
-    });
+    res = await callWithTimeout(false);
   }
 
   if (!res.ok) {
@@ -1754,12 +1760,22 @@ ${userAnswer}`;
 }
 
 async function sendFollowupMessage(appId, token, payload) {
-  const url = `https://discord.com/api/v10/webhooks/${appId}/${token}`;
-  await fetch(url, {
-    method: "POST",
+  const { flags: _ignoredFlags, ...patchPayload } = payload || {};
+  const url = `https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`;
+  const res = await fetch(url, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(patchPayload),
   });
+  if (!res.ok) {
+    // 若 @original 編輯失敗，備援改用 POST follow-up
+    const fallbackUrl = `https://discord.com/api/v10/webhooks/${appId}/${token}`;
+    await fetch(fallbackUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
 }
 
 async function handleFeynmanButton(interaction, env, roundId, idxStr) {
