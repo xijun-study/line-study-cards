@@ -1702,9 +1702,10 @@ ${card.core_points}
 ${userAnswer}`;
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const thinkingLevel = (env.GEMINI_THINKING_LEVEL || "low").trim().toLowerCase();
   const thinkingConfig = /^gemini-2\.5/i.test(model)
-    ? { thinkingBudget: 1024 }
-    : { thinkingLevel: "MEDIUM" };
+    ? { thinkingBudget: thinkingLevel === "low" ? 0 : 1024 }
+    : { thinkingLevel };
 
   const makeBody = (includeThinking) =>
     JSON.stringify({
@@ -1712,7 +1713,7 @@ ${userAnswer}`;
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig: {
         temperature: 0.35,
-        maxOutputTokens: 900,
+        maxOutputTokens: 2048,
         responseMimeType: "application/json",
         ...(includeThinking ? { thinkingConfig } : {}),
       },
@@ -1960,8 +1961,12 @@ async function processFeynmanSubmission(interaction, env, roundId, idx, userAnsw
       flags: EPHEMERAL_FLAG,
     });
   } catch (err) {
+    const isAbort = err?.name === "AbortError" || /aborted/i.test(String(err?.message || err));
+    const msg = isAbort
+      ? "⏱️ **AI 這次思考超過 25 秒超時了**（不是你的 API Key 有問題喔！）。請再試一次，或在 Cloudflare 把 `GEMINI_MODEL` 改成更快的 `gemini-3.5-flash-lite`。"
+      : `⚠️ AI 批改暫時失敗了：${String(err.message || err).slice(0, 220)}`;
     await sendFollowupMessage(appId, token, {
-      content: `⚠️ AI 批改暫時失敗了：${String(err.message || err).slice(0, 220)}\n請確認 Cloudflare Worker 是否已設定 \`GEMINI_API_KEY\`，或稍後再點按鈕試一次。`,
+      content: msg,
       flags: EPHEMERAL_FLAG,
     });
   }
