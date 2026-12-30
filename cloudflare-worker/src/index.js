@@ -1702,18 +1702,35 @@ ${card.core_points}
 ${userAnswer}`;
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+  const thinkingConfig = /^gemini-2\.5/i.test(model)
+    ? { thinkingBudget: 0 }
+    : { thinkingLevel: "LOW" };
+
+  const makeBody = (includeThinking) =>
+    JSON.stringify({
       systemInstruction: { parts: [{ text: systemInstruction }] },
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig: {
         temperature: 0.35,
+        maxOutputTokens: 900,
         responseMimeType: "application/json",
+        ...(includeThinking ? { thinkingConfig } : {}),
       },
-    }),
+    });
+
+  let res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: makeBody(true),
   });
+
+  if (res.status === 400) {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: makeBody(false),
+    });
+  }
 
   if (!res.ok) {
     const errText = await res.text();
