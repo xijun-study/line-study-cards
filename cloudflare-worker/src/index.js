@@ -1703,8 +1703,8 @@ ${userAnswer}`;
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const thinkingConfig = /^gemini-2\.5/i.test(model)
-    ? { thinkingBudget: 0 }
-    : { thinkingLevel: "LOW" };
+    ? { thinkingBudget: 1024 }
+    : { thinkingLevel: "MEDIUM" };
 
   const makeBody = (includeThinking) =>
     JSON.stringify({
@@ -1720,7 +1720,7 @@ ${userAnswer}`;
 
   const callWithTimeout = async (includeThinking) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), 25000);
     try {
       return await fetch(endpoint, {
         method: "POST",
