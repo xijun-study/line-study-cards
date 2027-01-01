@@ -1675,19 +1675,39 @@ async function callGeminiFeynmanCoach(env, card, userAnswer) {
     throw new Error("尚未在 Cloudflare Worker 設定 GEMINI_API_KEY");
   }
 
-  const systemInstruction = `你是一位結合《費曼學習法》與金益漢《巨人筆記》的「混合型 AI 讀書教練」。
-你的任務是批改使用者的「口語語音轉文字」讀書卡片輸出，語氣必須：
-- 先肯定講對的地方，讓人有動力繼續輸出
-- **直接、誠實、明確點出哪裡講得不好**（例如：只是在背標題/講套話、邏輯跳躍、漏掉最關鍵觀念、舉例貼不貼切、或跟卡片原意相反），不要敷衍說「都很棒！」
-- 把口語裡的贅詞（嗯、啊、就是、然後、那個、我覺得好像…）清乾淨，**嚴格保留使用者的原意、口吻與自身例子**，整理成一段 2～4 行可直接貼進 Obsidian 的乾淨筆記！
+  const systemInstruction = `你是一位嚴格但公正的《費曼學習法》×《巨人筆記》「混合型 AI 讀書教練」。
+你的任務是仔細批改使用者的「口語語音轉文字」輸出。**絕對不可以敷衍給高分，不可以「有講就給及格」**——請像真正的嚴師一樣拉開分數差距：
+- 如果只是敷衍一兩句、照唸卡片標題、講空洞套話（例如「這個觀念很重要」「要好好執行」），或是跟原卡片意思相反，必須誠實給低分（總分 < 50）！
+- 先肯定講對的地方，再**直接、具體點出失分原因**（哪個維度扣最多分、漏掉哪個關鍵邏輯、補上哪一句話就能拉到 85+ 分）。
+- 把口語裡的贅詞（嗯、啊、就是、然後、那個、我覺得好像…）清乾淨，**嚴格保留使用者的原意、口吻與自身例子**，整理成 2～4 行可直接貼進 Obsidian 的乾淨筆記！
+
+請針對以下 4 個維度各打 0～25 分（滿分 100，總分必須精準等於四項加總）：
+1. core_accuracy（核心準確度 0～25）：是否真正抓到原卡片的核心觀點與因果機制？
+   - 0～8：講偏、相反、完全沒講到重點
+   - 9～16：只講到標題字面或一半觀念
+   - 17～25：完整抓到核心機制與原因
+2. feynman_clarity（白話理解度 0～25）：是否真的用「自己的白話」講懂？
+   - 0～8：背名詞、空洞套話、像機器人唸稿
+   - 9～16：大致白話但部分含糊跳躍
+   - 17～25：連國三生都聽得懂，或有精準生活比喻
+3. personal_link（生活連結與應用 0～25）：有無連結自身經驗、真實案例或具體行動？
+   - 0～8：完全沒舉例、只有抽象道理
+   - 9～16：只有模糊舉例（「比如說工作上…」）
+   - 17～25：有具體個人經驗／情境或可執行步驟
+4. logic_depth（表達完整與邏輯 0～25）：內容是否言之有物、邏輯連貫？
+   - 0～8：只有敷衍一兩句、缺乏前因後果
+   - 9～16：結構尚可但缺關鍵推論
+   - 17～25：觀點清楚、因果連貫、收束完整
 
 請「只」回傳合法 JSON（不要 markdown code fence），格式如下：
 {
-  "score_accuracy": 0到10的整數（反映核心概念理解準確度）,
-  "has_personal_link": true或false（使用者是否有連結到自己的生活經驗、例子或自身行動）,
-  "polished_note": "去贅詞、保留原意的精修版個人筆記（2～4行繁體中文，不幫使用者硬塞他沒講到的觀念）",
-  "strength": "肯定使用者講對的核心（1～2句，具體引用他講得好的點）",
-  "weakness": "直接點出哪裡講得不好／漏掉的關鍵拼圖／哪裡太模糊或像套話（2～3句，溫和但絕不打哈哈，要讓人真的學到東西）",
+  "core_accuracy": 0到25的整數,
+  "feynman_clarity": 0到25的整數,
+  "personal_link": 0到25的整數,
+  "logic_depth": 0到25的整數,
+  "polished_note": "去贅詞、保留原意的精修版個人筆記（2～4行繁體中文，絕不硬塞使用者沒講的觀念）",
+  "strength": "具體肯定使用者講對的核心（1～2句）",
+  "weakness": "直接點出失分原因、哪裡講得不好／漏掉哪塊關鍵拼圖，以及『怎麼補就能拿高分』（2～3句）",
   "next_action": "1 句具體可執行的明日小行動（優先從使用者的話或卡片總結提煉）"
 }`;
 
@@ -1750,9 +1770,19 @@ ${userAnswer}`;
 
   const cleaned = rawText.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
   const parsed = JSON.parse(cleaned);
+  const clamp25 = (v) => Math.max(0, Math.min(25, Math.round(Number(v) || 0)));
+  const core_accuracy = clamp25(parsed.core_accuracy);
+  const feynman_clarity = clamp25(parsed.feynman_clarity);
+  const personal_link = clamp25(parsed.personal_link);
+  const logic_depth = clamp25(parsed.logic_depth);
+  const total_score_100 = core_accuracy + feynman_clarity + personal_link + logic_depth;
+
   return {
-    score_accuracy: Math.max(0, Math.min(10, Number(parsed.score_accuracy) || 0)),
-    has_personal_link: Boolean(parsed.has_personal_link),
+    core_accuracy,
+    feynman_clarity,
+    personal_link,
+    logic_depth,
+    total_score_100,
     polished_note: String(parsed.polished_note || "").trim(),
     strength: String(parsed.strength || "").trim(),
     weakness: String(parsed.weakness || "").trim(),
@@ -1849,92 +1879,141 @@ async function processFeynmanSubmission(interaction, env, roundId, idx, userAnsw
 
     const result = await callGeminiFeynmanCoach(env, card, userAnswer);
 
-    // 計算分數：鼓勵輸出 + 連結生活經驗 + 準確度 + 4 張全制霸
-    const basePts = 15;
-    const linkBonus = result.has_personal_link ? 5 : 0;
-    const accBonus = result.score_accuracy >= 8 ? 5 : 0;
-    let earnedPts = basePts + linkBonus + accBonus;
+    // 嚴格分級制（滿分 100）：不再「有講就給分」
+    const s100 = result.total_score_100;
+    let tierLabel = "❌ 未通過（需重講）";
+    let basePts = 0;
+    let passed = false;
+    let solid = false;
+    let embedColor = 0xEF4444;
+    if (s100 >= 85) {
+      tierLabel = "🔥 大師級輸出";
+      basePts = 30;
+      passed = true;
+      solid = true;
+      embedColor = 0x10B981;
+    } else if (s100 >= 70) {
+      tierLabel = "🟢 紮實內化";
+      basePts = 20;
+      passed = true;
+      solid = true;
+      embedColor = 0x10B981;
+    } else if (s100 >= 50) {
+      tierLabel = "🟡 勉強過關";
+      basePts = 10;
+      passed = true;
+      embedColor = 0xF59E0B;
+    }
 
-    // 檢查當日 4 張完成進度
+    // 追蹤每張卡最高分（可重講補分差！只有達標 >=50 才算完成，全制霸需 4 張皆 >=70）
     const progKey = `feynman_prog:${roundId}:${userId}`;
-    const prog = (await getKVJson(env.QUIZ_KV, progKey, null)) || { done: [], bonus_awarded: false };
-    const isFirstTimeForCard = !prog.done.includes(idx);
-    if (isFirstTimeForCard) prog.done.push(idx);
+    const prog = (await getKVJson(env.QUIZ_KV, progKey, null)) || { done: [], best_scores: {}, best_pts: {}, bonus_awarded: false };
+    if (!prog.best_scores) prog.best_scores = {};
+    if (!prog.best_pts) prog.best_pts = {};
+    if (!Array.isArray(prog.done)) prog.done = [];
 
+    const prevBestScore = Number(prog.best_scores[idx] || 0);
+    const prevBestPts = Number(prog.best_pts[idx] || 0);
+    const isNewRecord = s100 > prevBestScore;
+    const deltaPts = Math.max(0, basePts - prevBestPts);
+
+    if (passed && !prog.done.includes(idx)) prog.done.push(idx);
+    if (isNewRecord) {
+      prog.best_scores[idx] = s100;
+      prog.best_pts[idx] = Math.max(prevBestPts, basePts);
+    }
+
+    const solidCount = round.cards.filter((c) => Number(prog.best_scores[c.index] || 0) >= 70).length;
     let allClearBonus = 0;
-    if (prog.done.length >= round.cards.length && !prog.bonus_awarded) {
+    if (solidCount >= round.cards.length && !prog.bonus_awarded) {
       allClearBonus = FEYNMAN_DAILY_BONUS;
       prog.bonus_awarded = true;
     }
     await env.QUIZ_KV.put(progKey, JSON.stringify(prog), { expirationTtl: 60 * 60 * 24 * 14 });
 
-    // 更新個人戰績與連勝（只有首次完成這張卡才重複給分，重講覆蓋精修筆記不重複刷分）
+    // 更新個人戰績與連勝（只有「通過 >= 50 分」才計入連勝與答題數；重講破紀錄可補差額分數）
     const profileKey = `user:${userId}`;
     const profile = ensureProfile(await getKVJson(env.QUIZ_KV, profileKey, null), displayName);
     const weekId = getCurrentTaiwanWeekId();
     const todayStr = getCurrentTaiwanDateStr();
     let streakBonus = 0;
+    let totalAdd = deltaPts + allClearBonus;
 
-    if (isFirstTimeForCard) {
+    if (passed) {
       if (profile.last_quiz_date !== todayStr) {
         const d = diffDays(profile.last_quiz_date, todayStr);
         profile.streak = d === 1 ? (profile.streak || 0) + 1 : 1;
         profile.max_streak = Math.max(profile.max_streak || 0, profile.streak);
         profile.last_quiz_date = todayStr;
         streakBonus = calcStreakBonus(profile.streak);
+        totalAdd += streakBonus;
       }
-      const totalAdd = earnedPts + allClearBonus + streakBonus;
+      if (prevBestPts === 0) {
+        profile.total_answered = (profile.total_answered || 0) + 1;
+        if (solid) profile.total_correct = (profile.total_correct || 0) + 1;
+        profile.feynman_count = (profile.feynman_count || 0) + 1;
+      } else if (solid && prevBestScore < 70) {
+        profile.total_correct = (profile.total_correct || 0) + 1;
+      }
+    }
+
+    if (totalAdd > 0) {
       profile.total_score = (profile.total_score || 0) + totalAdd;
-      profile.total_answered = (profile.total_answered || 0) + 1;
-      if (result.score_accuracy >= 6) profile.total_correct = (profile.total_correct || 0) + 1;
-      profile.feynman_count = (profile.feynman_count || 0) + 1;
       if (!profile.weekly[weekId]) {
         profile.weekly[weekId] = { score: 0, answered: 0, correct: 0 };
       }
       profile.weekly[weekId].score += totalAdd;
-      profile.weekly[weekId].answered += 1;
-      if (result.score_accuracy >= 6) profile.weekly[weekId].correct += 1;
+      if (prevBestPts === 0 && passed) profile.weekly[weekId].answered += 1;
+      if (solid && prevBestScore < 70) profile.weekly[weekId].correct += 1;
       await env.QUIZ_KV.put(profileKey, JSON.stringify(profile));
-      earnedPts = totalAdd;
-    } else {
-      earnedPts = 0;
     }
 
-    // 儲存去贅詞精修版個人筆記（同張卡重講會更新為最新版本）
+    // 儲存去贅詞精修版個人筆記（只有分數更高或首次時更新為最佳版本）
     const notesKey = `feynman_notes:${userId}`;
     const notes = (await getKVJson(env.QUIZ_KV, notesKey, [])) || [];
-    const newEntry = {
-      date: todayStr,
-      book: card.book,
-      card_title: card.card_title,
-      card_path: card.card_path,
-      polished_note: result.polished_note,
-      weakness: result.weakness,
-      next_action: result.next_action,
-      score_accuracy: result.score_accuracy,
-    };
-    const filtered = notes.filter((n) => n.card_path !== card.card_path);
-    filtered.unshift(newEntry);
-    await env.QUIZ_KV.put(notesKey, JSON.stringify(filtered.slice(0, 60)));
+    if (isNewRecord || !notes.some((n) => n.card_path === card.card_path)) {
+      const newEntry = {
+        date: todayStr,
+        book: card.book,
+        card_title: card.card_title,
+        card_path: card.card_path,
+        polished_note: result.polished_note,
+        weakness: result.weakness,
+        next_action: result.next_action,
+        total_score_100: s100,
+      };
+      const filtered = notes.filter((n) => n.card_path !== card.card_path);
+      filtered.unshift(newEntry);
+      await env.QUIZ_KV.put(notesKey, JSON.stringify(filtered.slice(0, 60)));
+    }
 
-    const progressBadge = `${prog.done.length}／${round.cards.length}`;
-    const scoreLines = isFirstTimeForCard
-      ? `**+${earnedPts} 分**（輸出 +${basePts}${linkBonus ? `｜生活連結 +${linkBonus}` : ""}${accBonus ? `｜精準 +${accBonus}` : ""}${streakBonus ? `｜連勝 +${streakBonus}` : ""}${allClearBonus ? `｜🏆全制霸 +${allClearBonus}` : ""}）`
-      : "已更新為最新版精修筆記（同一張重講不重複計分）";
+    const progressBadge = `${prog.done.length}／${round.cards.length}（紮實 ${solidCount}／${round.cards.length}）`;
+    const scoreDetail = !passed
+      ? `**+0 分**（未達 50 分門檻，對照下方盲點重講就能拿分！）`
+      : totalAdd > 0
+      ? `**+${totalAdd} 分**（${prevBestPts > 0 ? `進步補差額 +${deltaPts}` : `基礎 +${deltaPts}`}${streakBonus ? `｜連勝 +${streakBonus}` : ""}${allClearBonus ? `｜🏆全制霸 +${allClearBonus}` : ""}）`
+      : `**+0 分**（未超過你這張最高分 ${prevBestScore} 分，不重複計分）`;
+
+    const rubricLine = `核心準確 **${result.core_accuracy}/25** ｜ 白話理解 **${result.feynman_clarity}/25** ｜ 生活連結 **${result.personal_link}/25** ｜ 邏輯完整 **${result.logic_depth}/25**`;
 
     const fields = [
+      {
+        name: `📊 嚴格細項評分｜總分 ${s100} / 100（${tierLabel}）`,
+        value: rubricLine,
+        inline: false,
+      },
       {
         name: "✨ 你的去贅詞精修版（可直接貼 Obsidian）",
         value: `>>> ${result.polished_note || "（精修失敗，請稍後再試）"}`.slice(0, 1020),
         inline: false,
       },
       {
-        name: "✅ 你抓對的核心",
-        value: (result.strength || "有跨出第一步開口輸出就很讚！").slice(0, 1020),
+        name: "✅ 你講對的核心",
+        value: (result.strength || "方向有抓到，繼續補強細節！").slice(0, 1020),
         inline: false,
       },
       {
-        name: "⚠️ 這裡可以講更好（盲點直擊）",
+        name: "⚠️ 失分原因＆怎麼補到 85+ 分",
         value: (result.weakness || "暫無明顯盲點，繼續保持！").slice(0, 1020),
         inline: false,
       },
@@ -1945,15 +2024,15 @@ async function processFeynmanSubmission(interaction, env, roundId, idx, userAnsw
       },
     ];
 
-    const footerText = `理解度 ${result.score_accuracy}/10｜今日進度 ${progressBadge}｜🔥 連勝 ${profile.streak || 0} 天｜輸入 /mynotes 匯出筆記`;
+    const footerText = `今日進度 ${progressBadge}｜🔥 連勝 ${profile.streak || 0} 天｜輸入 /mynotes 匯出筆記`;
 
     await sendFollowupMessage(appId, token, {
-      content: allClearBonus ? "🎉 **太強啦！今天 4 張卡片全部講完，解鎖今日全制霸 +20 分！**" : undefined,
+      content: allClearBonus ? "🎉 **太神啦！今天 4 張卡片全部達到 70+ 紮實內化，解鎖今日全制霸 +20 分！**" : undefined,
       embeds: [
         {
           title: `🤖 AI 教練批改｜${card.card_title}`,
-          description: `${scoreLines}\n📚 ${card.book}`,
-          color: result.score_accuracy >= 7 ? 0x10B981 : 0xF59E0B,
+          description: `${scoreDetail}\n📚 ${card.book}`,
+          color: embedColor,
           fields,
           footer: { text: footerText },
         },
